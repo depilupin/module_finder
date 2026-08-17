@@ -1,0 +1,316 @@
+const fs = require("fs");
+const path = require("path");
+const { parseModule, parseScript } = require("meriyah");
+const { extractDependencies } = require("./js_version_extractor.js");
+
+/**
+ * Regex-based fallback scanner that builds AST nodes for the 9 target patterns
+ * when strict AST parsers fail due to malformed, obfuscated, or mixed ESM/sloppy syntax.
+ */
+function fallbackScan(source) {
+  const body = [];
+  const lines = source.split("\n");
+
+  lines.forEach((lineText, idx) => {
+    const lineNum = idx + 1;
+    const loc = { start: { line: lineNum, column: 0 }, end: { line: lineNum, column: lineText.length } };
+
+    // 1. ImportDeclaration: import ... from "dep" or import "dep"
+    for (const m of lineText.matchAll(/import\s+(?:[\s\S]*?\s+from\s+)?["']([^"']+)["']/g)) {
+      if (!m[0].includes("import(")) {
+        body.push({
+          type: "ImportDeclaration",
+          source: { type: "Literal", value: m[1], raw: `"${m[1]}"` },
+          specifiers: [],
+          loc
+        });
+      }
+    }
+
+    // 2. ImportExpression: import("dep")
+    for (const m of lineText.matchAll(/import\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      body.push({
+        type: "ImportExpression",
+        source: { type: "Literal", value: m[1], raw: `"${m[1]}"` },
+        loc
+      });
+    }
+
+    // 3. require("dep")
+    for (const m of lineText.matchAll(/require\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      body.push({
+        type: "CallExpression",
+        callee: { type: "Identifier", name: "require" },
+        arguments: [{ type: "Literal", value: m[1], raw: `"${m[1]}"` }],
+        loc
+      });
+    }
+
+    // 4. define(["dep1", "dep2"])
+    for (const m of lineText.matchAll(/define\s*\(\s*\[([^\]]+)\]/g)) {
+      const deps = Array.from(m[1].matchAll(/["']([^"']+)["']/g)).map(x => ({ type: "Literal", value: x[1] }));
+      body.push({
+        type: "CallExpression",
+        callee: { type: "Identifier", name: "define" },
+        arguments: [{ type: "ArrayExpression", elements: deps }],
+        loc
+      });
+    }
+
+    // 5. System.import("dep")
+    for (const m of lineText.matchAll(/System\s*\.\s*import\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      body.push({
+        type: "CallExpression",
+        callee: {
+          type: "MemberExpression",
+          object: { type: "Identifier", name: "System" },
+          property: { type: "Identifier", name: "import" }
+        },
+        arguments: [{ type: "Literal", value: m[1], raw: `"${m[1]}"` }],
+        loc
+      });
+    }
+
+    // 6. importScripts("dep")
+    for (const m of lineText.matchAll(/importScripts\s*\(\s*["']([^"']+)["']\s*\)/g)) {
+      body.push({
+        type: "CallExpression",
+        callee: { type: "Identifier", name: "importScripts" },
+        arguments: [{ type: "Literal", value: m[1], raw: `"${m[1]}"` }],
+        loc
+      });
+    }
+
+    // 7. new URL("dep", import.meta.url)
+    for (const m of lineText.matchAll(/new\s+URL\s*\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)/g)) {
+      body.push({
+        type: "NewExpression",
+        callee: { type: "Identifier", name: "URL" },
+        arguments: [
+          { type: "Literal", value: m[1], raw: `"${m[1]}"` },
+          { type: "MemberExpression", object: { type: "MetaProperty" }, property: { type: "Identifier", name: "url" } }
+        ],
+        loc
+      });
+    }
+
+    // 8. CDN URLs
+    const cdnPats = [
+      /https?:\/\/cdn\.jsdelivr\.net\/npm\/[^@/\s]+@?[\d.]*/g,
+      /https?:\/\/unpkg\.com\/[^@/\s]+@?[\d.]*/g,
+      /https?:\/\/cdnjs\.cloudflare\.com\/ajax\/libs\/[^/\s]+\/[\d.]*/g,
+      /https?:\/\/cdn\.skypack\.dev\/[^@/\s]+@?[\d.]*/g,
+      /https?:\/\/esm\.sh\/[^@/\s]+@?[\d.]*/g,
+      /https?:\/\/esm\.run\/[^@/\s]+@?[\d.]*/g
+    ];
+    for (const pat of cdnPats) {
+      for (const match of lineText.matchAll(pat)) {
+        body.push({ type: "Literal", value: match[0], raw: `"${match[0]}"`, loc });
+      }
+    }
+
+    // 9. React.version = "18.2.0"
+    for (const m of lineText.matchAll(/([A-Za-z0-9_$]+)\s*\.\s*version\s*=\s*["']([^"']+)["']/g)) {
+      body.push({
+        type: "AssignmentExpression",
+        left: {
+          type: "MemberExpression",
+          object: { type: "Identifier", name: m[1] },
+          property: { type: "Identifier", name: "version" }
+        },
+        right: { type: "Literal", value: m[2], raw: `"${m[2]}"` },
+        loc
+      });
+    }
+  });
+
+  return { type: "Program", sourceType: "module", body };
+}
+
+/**
+ * Parses a JavaScript file using meriyah with fallback strategies
+ * and regex pattern extraction so AST generation never fails.
+ *
+ * @param {string} base64Source - Base64 encoded JavaScript string
+ * @param {string} sourceUrl  - Original URL of the file
+ * @param {string} depType    - Type field for JSONL ("js", "source", etc.)
+ */
+function parseJS(base64Source, sourceUrl, depType) {
+  let source;
+  try {
+    source = Buffer.from(base64Source, 'base64').toString('utf-8');
+  } catch (e) {
+    source = "";
+  }
+
+  // Handle HTML document downloads (e.g. 404/500 pages saved as .js)
+  if (/^\s*<(?:!DOCTYPE|html|head|body|div)/i.test(source)) {
+    const scripts = [];
+    const scriptRegex = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+    let match;
+    while ((match = scriptRegex.exec(source)) !== null) {
+      if (match[1].trim()) scripts.push(match[1]);
+    }
+    if (scripts.length > 0) {
+      source = scripts.join("\n;\n");
+    } else {
+      // Pure HTML error page with no inline script -> empty AST
+      const emptyAst = { type: "Program", sourceType: "module", body: [] };
+      extractDependencies(emptyAst, null, sourceUrl, depType);
+      return;
+    }
+  }
+
+  // Sanitize source code
+  const cleanSource = source.replace(/^#!.*/, "").replace(/<!--[\s\S]*?-->/g, "");
+
+  // Common options shared across all parse strategies
+  const common = {
+    ranges: true,
+    loc: true,
+    raw: true,
+    next: true,         // stage-3 proposals
+    jsx: true,          // JSX support
+    globalReturn: true, // allow top-level return (scripts/CommonJS)
+  };
+
+  const strategies = [
+    {
+      name: "module-loose",
+      fn: () => parseModule(cleanSource, { ...common, module: true, webcompat: true }),
+    },
+    {
+      name: "script-loose",
+      fn: () => parseScript(cleanSource, { ...common, module: false, webcompat: true }),
+    },
+  ];
+
+  let ast = null;
+  let usedStrategy = null;
+
+  for (const strategy of strategies) {
+    try {
+      ast = strategy.fn();
+      usedStrategy = strategy.name;
+      break;
+    } catch (_) {
+      // strategy failed – try next strategy
+    }
+  }
+
+  // If Meriyah parsers fail (e.g. due to syntax errors or mixed ESM/sloppy code), use fallback AST scanner
+  if (!ast) {
+    usedStrategy = "fallback-regex";
+    ast = fallbackScan(cleanSource);
+  }
+
+  // Extract license comments globally and search for JS Maps
+  // Extract license comments globally and search for JS Maps
+  const licenseDeps = [];
+  const commentRegex = /(?:\/\*[\s\S]*?\*\/)|(?:\/\/[^\r\n]*)/g;
+  let match;
+  while ((match = commentRegex.exec(source)) !== null) {
+    const comment = match[0];
+    
+    // JS Map Extraction
+    if (comment.includes("sourceMappingURL=")) {
+      const mapMatch = /sourceMappingURL=([^\s]+)/.exec(comment);
+      if (mapMatch && sourceUrl) {
+        try {
+          const mapUrl = new URL(mapMatch[1], sourceUrl).href;
+          console.log(JSON.stringify({ type: "_map_discovery", url: mapUrl }));
+        } catch (e) {
+          // invalid URL, ignore
+        }
+      }
+    }
+
+    // License Extraction
+    if (!comment.startsWith("/*!") && !comment.includes("@license") && !comment.includes("@preserve")) {
+      continue;
+    }
+    const nameVerRegex = /([a-zA-Z0-9_\-\.\@]{2,})\s*(?:v|version\s+|@version\s+|@)?(\d+\.\d+\.\d+(?:-[a-zA-Z0-9\.]+)?)/ig;
+    let nvMatch;
+    while ((nvMatch = nameVerRegex.exec(comment)) !== null) {
+      let depName = nvMatch[1];
+      const depVer = nvMatch[2];
+      const ignoreWords = ["@version", "version", "license", "copyright", "release", "build", "this"];
+      if (ignoreWords.includes(depName.toLowerCase())) continue;
+      
+      // Inject as an AssignmentExpression so js_version_extractor natively picks it up
+      licenseDeps.push({
+          type: "AssignmentExpression",
+          left: {
+            type: "MemberExpression",
+            object: { type: "Identifier", name: depName },
+            property: { type: "Identifier", name: "version" }
+          },
+          right: { type: "Literal", value: depVer, raw: `"${depVer}"` },
+          loc: { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } }
+      });
+    }
+  }
+
+  if (ast && licenseDeps.length > 0) {
+    if (ast.body && Array.isArray(ast.body)) {
+      ast.body.push(...licenseDeps);
+    } else if (ast.program && ast.program.body && Array.isArray(ast.program.body)) {
+      ast.program.body.push(...licenseDeps);
+    }
+  }
+
+  // Pass directly in memory! No JSON to disk.
+  extractDependencies(ast, null, sourceUrl, depType);
+}
+
+// --- CLI entry point ---
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  
+  if (args[0] === "--daemon") {
+    const readline = require("readline");
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+      terminal: false
+    });
+
+    let currentBuffer = "";
+
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      try {
+        if (line.startsWith("CHUNK|")) {
+          // Format: CHUNK|sourceUrl|depType|base64Chunk
+          const parts = line.split("|");
+          currentBuffer += parts[3];
+        } else if (line.startsWith("EXECUTE|")) {
+          // Format: EXECUTE|sourceUrl|depType
+          const parts = line.split("|");
+          parseJS(currentBuffer, parts[1], parts[2]);
+          currentBuffer = "";
+          console.log("IPC_DONE");
+        } else {
+          // Legacy Format: base64Source|sourceUrl|depType
+          const parts = line.split("|");
+          if (parts.length >= 3) {
+            parseJS(parts[0], parts[1], parts[2]);
+          }
+          console.log("IPC_DONE");
+        }
+      } catch (err) {
+        currentBuffer = "";
+        console.error(`{"error": "${err.message}"}`);
+        console.log("IPC_DONE");
+      }
+    });
+  } else {
+    if (args.length < 3) {
+      console.error("Usage: node js_parser.js <base64_source> <source_url> <type>");
+      process.exit(1);
+    }
+    parseJS(args[0], args[1], args[2]);
+  }
+}
+
+module.exports = { parseJS };

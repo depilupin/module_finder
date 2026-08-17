@@ -1,0 +1,157 @@
+import os
+import select
+import base64
+import requests
+import json
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+from src.backend.services.base import BaseService
+from src.backend.core.registry import ServiceRegistry
+from src.backend.services.js_parser.pool import NodePool
+from src.backend.services.js_parser.parsers.file_parser import script_stripper_b64
+from src.backend.services.js_parser.parsers.json_map_parser import (
+    extract_dependencies_from_package_json,
+    extract_dependencies_from_package_lock_json,
+    extract_dependencies_from_js_map
+)
+from utils.color import error
+from utils.logger import get_logger
+
+log = get_logger()
+
+class JSParserService(BaseService):
+    def initialize(self, config: dict):
+        self.config = config
+        
+        self.session = requests.Session()
+        retry = Retry(connect=5, read=5, backoff_factor=1, status_forcelist=[ 500, 502, 503, 504 ])
+        adapter = HTTPAdapter(max_retries=retry, pool_connections=100, pool_maxsize=100)
+        self.session.mount('http://', adapter)
+        self.session.mount('https://', adapter)
+        self.session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+        
+        js_parser_dir = os.path.dirname(os.path.abspath(__file__))
+        node_modules_dir = os.path.join(js_parser_dir, "node_modules")
+        
+        if not os.path.exists(node_modules_dir):
+            log.info("Node.js dependencies not found. Installing 'meriyah' via npm...")
+            import subprocess
+            try:
+                subprocess.run(["npm", "install"], cwd=js_parser_dir, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log.info("Dependencies installed successfully!")
+            except Exception as e:
+                log.error(f"Failed to install Node.js dependencies. Ensure 'npm' is installed: {e}")
+        
+        max_workers = config.get("extractor", {}).get("max_workers", 50)
+        pool_size = config.get("extractor", {}).get("node_pool_size", max_workers)
+        self.network_timeout = config.get("extractor", {}).get("network_timeout", 30)
+        self.node_pool = NodePool(pool_size=pool_size)
+
+    def execute(self, payload: dict) -> dict:
+        file_type = payload.get("type")
+        url = payload.get("url")
+        result_file = payload.get("result_file")
+        file_lock = payload.get("file_lock")
+        dynamic_tasks_queue = payload.get("dynamic_tasks_queue")
+
+        try:
+            if file_type == "lock":
+                extract_dependencies_from_package_lock_json(url, result_file, None, file_lock)
+            elif file_type == "pkg":
+                extract_dependencies_from_package_json(url, result_file, None, file_lock)
+            elif file_type == "map":
+                extract_dependencies_from_js_map(url, result_file, None, file_lock)
+            elif file_type == "js":
+                self.js_parse_pipeline(result_file, url, file_lock, dynamic_tasks_queue)
+            elif file_type == "src":
+                self.source_parse_pipeline(result_file, url, file_lock, dynamic_tasks_queue)
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+        return {"success": True}
+
+    def js_parse_pipeline(self, result_file, line, file_lock, dynamic_tasks_queue):
+        try:
+            resp = self.session.get(line, timeout=self.network_timeout, verify=False)
+            resp.raise_for_status()
+            b64_bytes = base64.b64encode(resp.content)
+        except Exception as e:
+            log.warning(f"Failed to fetch or encode {line}: {e}")
+            return
+
+        node_proc = self.node_pool.acquire()
+        try:
+            mv = memoryview(b64_bytes)
+            chunk_size = 1048576
+            for i in range(0, len(mv), chunk_size):
+                chunk = mv[i:i+chunk_size].tobytes().decode("utf-8")
+                node_proc.stdin.write(f"CHUNK|{line}|js|{chunk}\n")
+            
+            node_proc.stdin.write(f"EXECUTE|{line}|js\n")
+            node_proc.stdin.flush()
+            
+            self._read_node_proc(node_proc, result_file, file_lock, dynamic_tasks_queue)
+        except TimeoutError as e:
+            log.error(f"Timeout parsing {line}: {e}")
+            node_proc = self.node_pool.recreate(node_proc)
+        finally:
+            self.node_pool.release(node_proc)
+
+    def source_parse_pipeline(self, result_file, line, file_lock, dynamic_tasks_queue):
+        b64_str = script_stripper_b64(line, silent=True)
+        if not b64_str:
+            return
+
+        node_proc = self.node_pool.acquire()
+        try:
+            b64_bytes = b64_str.encode("utf-8")
+            mv = memoryview(b64_bytes)
+            chunk_size = 1048576
+            for i in range(0, len(mv), chunk_size):
+                chunk = mv[i:i+chunk_size].tobytes().decode("utf-8")
+                node_proc.stdin.write(f"CHUNK|{line}|source|{chunk}\n")
+                
+            node_proc.stdin.write(f"EXECUTE|{line}|source\n")
+            node_proc.stdin.flush()
+            
+            self._read_node_proc(node_proc, result_file, file_lock, dynamic_tasks_queue)
+        except TimeoutError as e:
+            log.error(f"Timeout parsing {line}: {e}")
+            node_proc = self.node_pool.recreate(node_proc)
+        finally:
+            self.node_pool.release(node_proc)
+
+    def _read_node_proc(self, node_proc, result_file, file_lock, dynamic_tasks_queue):
+        buffer = []
+        while True:
+            ready, _, _ = select.select([node_proc.stdout], [], [], 300.0)
+            if not ready:
+                raise TimeoutError("Node daemon hung for > 5 minutes.")
+                
+            resp_line = node_proc.stdout.readline()
+            if not resp_line: break
+            if resp_line.strip() == "IPC_DONE": break
+            
+            try:
+                if '"_map_discovery"' in resp_line:
+                    rj = json.loads(resp_line)
+                    if dynamic_tasks_queue:
+                        dynamic_tasks_queue.put(rj.get("url"))
+                    continue
+                    
+                buffer.append(resp_line)
+            except Exception as e:
+                log.warning(f"Failed to process IPC payload: {e}")
+                
+        if buffer:
+            if file_lock: file_lock.acquire()
+            try:
+                with open(result_file, "a") as f:
+                    f.writelines(buffer)
+            finally:
+                if file_lock: file_lock.release()
+
+    def cleanup(self):
+        self.node_pool.shutdown()
+
+ServiceRegistry.register("js_parser", JSParserService)
