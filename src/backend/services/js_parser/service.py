@@ -1,4 +1,5 @@
 import os
+import time
 import select
 import base64
 import requests
@@ -19,29 +20,33 @@ from utils.logger import get_logger
 
 log = get_logger()
 
+# Wall-clock deadline (seconds) for a single Node.js IPC round-trip
+_NODE_TIMEOUT = 300.0
+
 class JSParserService(BaseService):
     def initialize(self, config: dict):
         self.config = config
-        
+
         self.session = requests.Session()
-        retry = Retry(connect=5, read=5, backoff_factor=1, status_forcelist=[ 500, 502, 503, 504 ])
+        retry = Retry(connect=5, read=5, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
         adapter = HTTPAdapter(max_retries=retry, pool_connections=100, pool_maxsize=100)
         self.session.mount('http://', adapter)
         self.session.mount('https://', adapter)
         self.session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
-        
+
         js_parser_dir = os.path.dirname(os.path.abspath(__file__))
         node_modules_dir = os.path.join(js_parser_dir, "node_modules")
-        
+
         if not os.path.exists(node_modules_dir):
             log.info("Node.js dependencies not found. Installing 'meriyah' via npm...")
             import subprocess
             try:
-                subprocess.run(["npm", "install"], cwd=js_parser_dir, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(["npm", "install"], cwd=js_parser_dir, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 log.info("Dependencies installed successfully!")
             except Exception as e:
                 log.error(f"Failed to install Node.js dependencies. Ensure 'npm' is installed: {e}")
-        
+
         max_workers = config.get("extractor", {}).get("max_workers", 50)
         pool_size = config.get("extractor", {}).get("node_pool_size", max_workers)
         self.network_timeout = config.get("extractor", {}).get("network_timeout", 30)
@@ -79,70 +84,71 @@ class JSParserService(BaseService):
             log.warning(f"Failed to fetch or encode {line}: {e}")
             return
 
-        node_proc = self.node_pool.acquire()
-        try:
-            mv = memoryview(b64_bytes)
-            chunk_size = 1048576
-            for i in range(0, len(mv), chunk_size):
-                chunk = mv[i:i+chunk_size].tobytes().decode("utf-8")
-                node_proc.stdin.write(f"CHUNK|{line}|js|{chunk}\n")
-            
-            node_proc.stdin.write(f"EXECUTE|{line}|js\n")
-            node_proc.stdin.flush()
-            
-            self._read_node_proc(node_proc, result_file, file_lock, dynamic_tasks_queue)
-        except TimeoutError as e:
-            log.error(f"Timeout parsing {line}: {e}")
-            node_proc = self.node_pool.recreate(node_proc)
-        finally:
-            self.node_pool.release(node_proc)
+        self._run_node_pipeline(result_file, line, "js", b64_bytes, file_lock, dynamic_tasks_queue)
 
     def source_parse_pipeline(self, result_file, line, file_lock, dynamic_tasks_queue):
         b64_str = script_stripper_b64(line, silent=True)
         if not b64_str:
             return
 
+        self._run_node_pipeline(result_file, line, "source", b64_str.encode("utf-8"), file_lock, dynamic_tasks_queue)
+
+    def _run_node_pipeline(self, result_file, url, dep_type, b64_bytes, file_lock, dynamic_tasks_queue):
+        """Acquire a Node daemon, send data, read result. On timeout recreate daemon without double-release."""
         node_proc = self.node_pool.acquire()
+        timed_out = False
         try:
-            b64_bytes = b64_str.encode("utf-8")
             mv = memoryview(b64_bytes)
             chunk_size = 1048576
             for i in range(0, len(mv), chunk_size):
-                chunk = mv[i:i+chunk_size].tobytes().decode("utf-8")
-                node_proc.stdin.write(f"CHUNK|{line}|source|{chunk}\n")
-                
-            node_proc.stdin.write(f"EXECUTE|{line}|source\n")
+                chunk = mv[i:i + chunk_size].tobytes().decode("utf-8")
+                node_proc.stdin.write(f"CHUNK|{url}|{dep_type}|{chunk}\n")
+
+            node_proc.stdin.write(f"EXECUTE|{url}|{dep_type}\n")
             node_proc.stdin.flush()
-            
+
             self._read_node_proc(node_proc, result_file, file_lock, dynamic_tasks_queue)
         except TimeoutError as e:
-            log.error(f"Timeout parsing {line}: {e}")
-            node_proc = self.node_pool.recreate(node_proc)
+            log.error(f"Timeout parsing {url}: {e}")
+            timed_out = True
+            # recreate() kills the old proc, spawns a fresh one, and puts it back in the pool
+            self.node_pool.recreate(node_proc)
         finally:
-            self.node_pool.release(node_proc)
+            # If a timeout occurred, recreate() already returned the new proc to the pool;
+            # releasing the old (dead) proc here would corrupt the pool.
+            if not timed_out:
+                if node_proc.poll() is not None:
+                    self.node_pool.recreate(node_proc)
+                else:
+                    self.node_pool.release(node_proc)
 
     def _read_node_proc(self, node_proc, result_file, file_lock, dynamic_tasks_queue):
+        """Read IPC output from a Node daemon until IPC_DONE or EOF.
+        
+        Uses a wall-clock deadline loop to ensure we don't block indefinitely.
+        """
         buffer = []
-        while True:
-            ready, _, _ = select.select([node_proc.stdout], [], [], 300.0)
-            if not ready:
-                raise TimeoutError("Node daemon hung for > 5 minutes.")
-                
+        deadline = time.monotonic() + _NODE_TIMEOUT
+        while time.monotonic() < deadline:
             resp_line = node_proc.stdout.readline()
-            if not resp_line: break
-            if resp_line.strip() == "IPC_DONE": break
-            
+            if not resp_line:
+                break
+            if resp_line.strip() == "IPC_DONE":
+                break
+
             try:
                 if '"_map_discovery"' in resp_line:
                     rj = json.loads(resp_line)
                     if dynamic_tasks_queue:
                         dynamic_tasks_queue.put(rj.get("url"))
                     continue
-                    
+
                 buffer.append(resp_line)
             except Exception as e:
                 log.warning(f"Failed to process IPC payload: {e}")
-                
+        else:
+            raise TimeoutError(f"Node daemon hung for > {_NODE_TIMEOUT:.0f}s (wall-clock).")
+
         if buffer:
             if file_lock: file_lock.acquire()
             try:

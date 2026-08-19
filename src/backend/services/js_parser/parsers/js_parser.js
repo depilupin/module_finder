@@ -282,12 +282,20 @@ if (require.main === module) {
       try {
         if (line.startsWith("CHUNK|")) {
           // Format: CHUNK|sourceUrl|depType|base64Chunk
-          const parts = line.split("|");
-          currentBuffer += parts[3];
+          // sourceUrl may contain '|', so locate the chunk using the last two '|' chars
+          // (depType and base64 data never contain '|').
+          const withoutPrefix = line.slice("CHUNK|".length);
+          const lastPipe = withoutPrefix.lastIndexOf("|");
+          currentBuffer += withoutPrefix.slice(lastPipe + 1);
         } else if (line.startsWith("EXECUTE|")) {
           // Format: EXECUTE|sourceUrl|depType
-          const parts = line.split("|");
-          parseJS(currentBuffer, parts[1], parts[2]);
+          // depType is a simple word (js/source) and never contains '|',
+          // so split on the last '|' to correctly handle URLs that contain '|'.
+          const withoutPrefix = line.slice("EXECUTE|".length);
+          const lastPipe = withoutPrefix.lastIndexOf("|");
+          const sourceUrl = withoutPrefix.slice(0, lastPipe);
+          const depType   = withoutPrefix.slice(lastPipe + 1);
+          parseJS(currentBuffer, sourceUrl, depType);
           currentBuffer = "";
           console.log("IPC_DONE");
         } else {

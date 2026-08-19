@@ -14,25 +14,25 @@ class ReconService(BaseService):
         target = payload.get("target")
         alive_file = payload.get("alive_file")
         paths_file = payload.get("paths_file")
-        
+
         if mode == "1":
-            c1 = find_alive_subdomains(target, alive_file)
+            c1 = find_alive_subdomains(target, alive_file, self.config)
             if c1 == 0:
                 log.error("No subdomains found. WAF blocked or invalid target?")
                 return {"success": False}
-            c2 = enumerate_paths(alive_file, paths_file)
+            c2 = enumerate_paths(alive_file, paths_file, self.config)
             if c2 == 0:
                 log.error("No paths found by Katana. WAF blocked?")
                 return {"success": False}
             return {"success": True, "alive_file": alive_file, "paths_file": paths_file}
-            
+
         elif mode == "2":
-            c2 = enumerate_paths(target, paths_file)
+            c2 = enumerate_paths(target, paths_file, self.config)
             if c2 == 0:
                 log.error("No paths found by Katana.")
                 return {"success": False}
             return {"success": True, "alive_file": target, "paths_file": paths_file}
-            
+
         return {"success": False}
 
     def cleanup(self):

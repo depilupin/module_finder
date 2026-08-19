@@ -1,19 +1,25 @@
 import re
 
-def is_js_file(text):
-    pattern = r"[^\s]+\.js(?:\?[^#\s]*)?(?:#\S*)?$"
-    return bool(re.search(pattern, text))
+def is_js_file(url):
+    return bool(re.search(r'\.js(?![a-zA-Z0-9_])', url)) and not is_js_map(url)
 
-def is_package_json(text):
-    pattern = r"(?:^|/)package\.json(?:\?[^#\s]*)?(?:#\S*)?$"
-    return bool(re.search(pattern, text))
+def is_js_map(url):
+    return bool(re.search(r'\.js\.map', url))
 
+def is_package_json(url):
+    return url.endswith('package.json')
 
-def is_package_lock_json(text):
-    pattern = r"(?:^|/)package-lock\.json(?:\?[^#\s]*)?(?:#\S*)?$"
-    return bool(re.search(pattern, text))
+def is_package_lock_json(url):
+    return url.endswith('package-lock.json')
 
+def is_php_manifest(url):
+    return url.endswith('composer.json') or url.endswith('composer.lock')
 
-def is_js_map(text):
-    pattern = r"[^/\s]+\.js\.map(?:\?[^#\s]*)?(?:#\S*)?$"
-    return bool(re.search(pattern, text))
+def is_python_manifest(url):
+    return url.endswith('requirements.txt') or url.endswith('Pipfile') or url.endswith('Pipfile.lock') or url.endswith('pyproject.toml')
+
+def is_java_manifest(url):
+    return url.endswith('pom.xml') or url.endswith('build.gradle') or url.endswith('build.gradle.kts')
+
+def is_wp_manifest(url):
+    return 'wp-includes/version.php' in url or 'readme.txt' in url or 'style.css' in url

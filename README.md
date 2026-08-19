@@ -1,130 +1,134 @@
 # Module Finder v2.5 (Enterprise Edition)
 
-**Module Finder v2** is a highly concurrent, zero-disk I/O recon and client-side dependency extraction framework. Developed exclusively for **Thread Security™**, it acts as an ultra-fast crawler and JavaScript AST parser to discover exposed module dependencies, source maps, and root configuration files across distributed infrastructure. 
+**Module Finder v2** is a highly concurrent, zero-disk I/O recon and client-side dependency extraction framework. Developed exclusively for **Thread Security™**, it acts as an ultra-fast crawler and multi-language AST parser to discover exposed module dependencies, source maps, framework annotations, and root configuration files across distributed infrastructure.
 
-Unlike traditional security scanners that download files to disk and parse them sequentially, Module Finder v2 leverages an asynchronous IPC pipeline, "hot" daemon pooling, and lossless chunking to analyze massive JavaScript bundles in real-time, operating entirely in memory.
+Unlike traditional security scanners that download files to disk and parse them sequentially, Module Finder v2 leverages an asynchronous IPC pipeline, multi-language "hot" daemon pooling, and lossless chunking to analyze massive JavaScript bundles, PHP source files, Python scripts, Java files, and WordPress manifests in real-time, operating entirely in memory.
 
 ---
 
 ## ⚡ Core Architecture Details
 
-### 1. Zero-Disk I/O Pipeline
+### 1. Multi-Language Zero-Disk I/O Pipeline
 The single biggest bottleneck in high-speed scanning is disk I/O latency. To eliminate this, Module Finder completely bypasses temporary files:
 - **Base64 Payload Chunking**: Files downloaded by the Python backend are immediately encoded in Base64 and chunked into exact 1MB payloads.
-- **Asynchronous IPC**: These payloads are piped directly over `stdin` into background Node.js processes.
-- **Memory-Safe Execution**: The Node.js daemons buffer these chunks natively in memory, decode them back to UTF-8 losslessly, parse the AST, and clear their garbage collectors without a single byte ever touching the physical disk.
+- **Asynchronous IPC**: These payloads are piped directly over `stdin` into background daemon processes.
+- **Memory-Safe Execution**: The daemons buffer these chunks natively in memory, decode them back to UTF-8 losslessly, parse the AST, and return extracted dependencies via `stdout` without a single byte ever touching the physical disk.
 
-### 2. Node.js V8 Daemon Pooling
-Spawning a new Node.js process for every discovered JavaScript file incurs a massive initialization overhead (~200ms per file). 
-- Module Finder implements a **Hot Daemon Pool** (default: 15 persistent Node.js engines).
+### 2. Hot Daemon Pooling
+Spawning a new interpreter process (Node, Python, PHP, Java) for every discovered file incurs massive initialization overhead.
+- Module Finder implements a **Hot Daemon Pool** (scalable via configuration).
 - These engines are spawned once at startup and run indefinitely in the background.
-- A thread-safe Python `Queue` (the `NodePool` class) manages the checkout and release of these daemons.
-- When a Python worker thread receives a JS file, it acquires a free daemon, streams the file via IPC, receives the parsed JSON dependencies via `stdout`, and releases the daemon back into the pool instantly.
+- A thread-safe Python `Queue` (the `IPCPool` class) manages the checkout, lease, and recovery of these daemons.
 
-### 3. Multi-Threaded Concurrency Model
-The framework manages network blocking and asynchronous parsing using advanced Python concurrency:
-- **Thread Pool Executor**: Bounded to 50 active worker threads to prevent socket exhaustion while maximizing network throughput.
-- **Dynamic Task Queueing**: While the engine iterates over discovered files (`paths.txt`), any *new* dependencies discovered dynamically (e.g., hidden `.js.map` URLs found inside JS comments) are shoved into a `dynamic_tasks_queue`. 
-- **Non-Blocking UI**: The main loop dynamically checks both the asynchronous file generator and the dynamic task queue concurrently, updating the `katana`/`rich` UI progress bar flawlessly without race conditions.
+### 3. Chaos Shield (Self-Healing Reliability)
+AST parsers are susceptible to crashes, segmentation faults (e.g., LibCST segfaults on 10,000+ nested parentheses), or memory leaks under fuzzed inputs.
+- The pool manager continuously monitors daemon health during execution using active process polling (`proc.poll()`).
+- If a daemon terminates unexpectedly (such as from a SIGKILL, segfault, or syntax panic), the engine intercepts the exit, discards the dead slot, and automatically spawns a fresh replacement daemon without leaking resources or interrupting the pipeline.
 
-### 4. Advanced AST Parsing (Meriyah Engine)
-To accurately extract NPM package dependencies from complex frontend bundles (Webpack, Vite, Rollup):
-- The Node.js daemons utilize **Meriyah**, an ultra-fast JavaScript parser, to generate an Abstract Syntax Tree (AST).
-- The AST is walked to identify `ImportDeclaration`, `CallExpression` (`require()`), and `AssignmentExpression` (`App.version = "1.0.0"`).
-- **Graceful Degradation**: If Meriyah encounters malformed or mixed ESM/CommonJS syntax, the daemon gracefully falls back to a custom, high-speed Regex scanner.
-- Internal path aliases (e.g. `import { x } from '@/components'`) are natively filtered to minimize the False Positive Rate (FPR).
+### 4. Selective Parser Scaling
+Users can run specific extractors depending on their target landscape.
+- Configurable directly from the **TUI Prompts** or in `config.json` via the `extractor.enabled_services` option (e.g. `["php", "python"]` to skip JavaScript).
+- Skipped URLs are filtered during routing, preventing unneeded daemons from spawning.
+
+---
+
+## 📊 Capabilities & Target Matrix
+
+| Language/Target | Hot Daemon Parser | Supported Manifests & File Types |
+| :--- | :--- | :--- |
+| **JavaScript / Node** | Meriyah ES6 parser (Node.js) | `package.json`, `package-lock.json`, `.js` (ESM/CJS), `.js.map`, inline HTML script tags |
+| **PHP** | `nikic/php-parser` daemon (PHP) | `composer.json`, `composer.lock`, `.php` (namespaces, `use`, `require`, `include`) |
+| **Python** | LibCST concrete tree parser (Python) | `requirements.txt`, `pyproject.toml`, `Pipfile`, `Pipfile.lock`, `.py` (imports, futures) |
+| **Java** | `javaparser` engine daemon (Java) | `pom.xml` (Maven), `build.gradle`, `build.gradle.kts`, `.java` (framework annotations, imports) |
+| **WordPress** | Regex WP-Specific Routing | `wp-includes/version.php` (Core), plugin `readme.txt`, theme `style.css` |
 
 ---
 
 ## ⚙️ Prerequisites
 
-The framework requires **Python 3.x**, **Node.js**, and several external Go-based recon tools to be installed and available in your system `$PATH`:
+The framework requires **Python 3.13+**, **Node.js**, **PHP**, **Java (javac)**, and several Go-based recon tools to be available in your system `$PATH`:
 
-- [subfinder](https://github.com/projectdiscovery/subfinder) (Subdomain enumeration)
-- [httpx-toolkit](https://github.com/projectdiscovery/httpx) (Alive host checking)
-- [katana](https://github.com/projectdiscovery/katana) (Web crawling and spidering)
-
-## 📦 Installation
-
-1. Clone the repository to your local machine.
-2. Install the necessary Node.js modules for the AST parser:
-   ```bash
-   npm install meriyah
-   ```
-3. Install the required Python backend dependencies:
-   ```bash
-   pip install rich requests urllib3
-   ```
+- **uv** (Python package manager — replaces pip/venv)
+- **Node.js** ≥ 18 (for the Meriyah AST pool)
+- **PHP** ≥ 8.1 (for the PHP parser pool)
+- **Java JDK** ≥ 17 (for compiling/running the Java parser daemon)
+- **subfinder** (Subdomain enumeration)
+- **httpx-toolkit** (Alive host checking)
+- **katana** (Web crawling and spidering)
 
 ---
 
-## 🛠️ Configuration
+## 📦 Installation
 
-The engine's concurrency scaling, crawler depth, and network timeouts are globally controlled via `config.json`. 
+```bash
+# 1. Clone the repository
+git clone <repo-url> && cd module_finder
 
-```json
-{
-  "subfinder": {
-    "_comment": "Phase 1: Subdomain enumeration.",
-    "threads": 10
-  },
-  "httpx": {
-    "_comment": "Phase 1: Verifying alive subdomains.",
-    "threads": 50
-  },
-  "katana": {
-    "_comment": "Phase 2: Spidering/Crawling for paths.",
-    "concurrency": 10,
-    "parallelism": 5,
-    "depth": 3
-  },
-  "checker": {
-    "_comment": "Phase 3: Root file discovery (package.json / package-lock.json).",
-    "threads": 50,
-    "timeout": 10
-  },
-  "extractor": {
-    "_comment": "Phase 4: AST parsing network fetch limitations.",
-    "network_timeout": 30
-  }
-}
+# 2. Sync all Python dependencies
+uv sync
+
+# 3. Compile the Java AST Daemon and pull PHP dependencies
+#    (These run automatically on first execution, but can be pre-built)
+cd src/backend/services/js_parser && npm install && cd -
+cd src/backend/services/php_parser && composer install && cd -
 ```
-*Note: If `config.json` is missing, the engine will automatically generate it with default safe parameters.*
 
 ---
 
 ## 🚀 Usage
 
-Start the interactive terminal UI by running:
+### Option A — Local TUI execution (using uv)
+
 ```bash
-python3 -m modulefinder
+uv run module-finder
 ```
 
-You will be prompted to enter a **folder name** for your scan (e.g., `target_scan`). All results will be saved to `output/<folder_name>/scan_result.json`.
+### Option B — Docker container execution (Zero local dependencies)
 
-You can then select one of the **4 Operational Modes**:
+For extreme portability and zero system-level installation of PHP, Java JDK, Node.js, subfinder, httpx, and katana, you can build and run using Docker:
+
+```bash
+# 1. Build the Docker image (pre-caches dependencies and pre-compiles daemons)
+docker build -t module-finder .
+
+# 2. Run the TUI interactively (binds the output directory to persist results)
+docker run -it --rm -v $(pwd)/output:/app/output module-finder
+
+# 3. Or run the test suites directly inside the containerized environment
+docker run --rm module-finder pytest tests/ --ignore=tests/test_live_internet.py -v
+```
+
+### Operational Modes
 
 1. **Full Target (Domain)**
-   Provide a root domain. The engine will automatically run the full pipeline: `subfinder` → `httpx` → `katana` → `AST Parsing`.
+   Provide a root domain. The engine runs the full pipeline: Subdomain enumeration (`subfinder`) ──> Alive check (`httpx`) ──> Crawl (`katana`) ──> AST Parsing.
 2. **Live Hosts (Alive Subdomains)**
-   Provide a text file containing alive subdomains (e.g., `https://sub.domain.com`). Skips DNS enumeration and jumps straight to spidering.
+   Provide a text file containing alive subdomains. Skips subdomain enumeration and jumps straight to crawling.
 3. **Direct Parse (Paths)**
-   Provide a text file containing direct URLs to JavaScript files. Skips all reconnaissance and immediately begins the IPC streaming pipeline.
+   Provide a text file containing direct URLs (JS, PHP, Py, Java, XML). Skips all recon and immediately begins the AST/manifest parsing pipeline.
 4. **Domain List**
-   Provide a text file containing multiple root domains (e.g. `domains.txt`). The engine will sequentially loop through each domain natively, execute the full pipeline, and isolate each domain's output into its own dedicated sub-folder (e.g. `output/lists/numer.ai/scan_result.json`).
+   Provide a text file containing multiple root domains. The engine loops through each, isolates outputs, and generates individual report directories.
 
 ---
 
-## 🧠 Pipeline Execution Flow
+## 🧪 Testing
 
-1. **Phase 1 (Enumeration)**
-   `subfinder` discovers subdomains and pipes them synchronously into `httpx-toolkit` to filter out dead hosts and verify HTTP/HTTPS connectivity.
-2. **Phase 2 (Crawling)**
-   `katana` explores the DOM of alive hosts, spidering up to a specified depth (default: 3) for internal JS files, dependencies, and linked APIs.
-3. **Phase 3 (Root File Discovery)**
-   An async python subprocess rapidly checks root directories for exposed `package.json` and `package-lock.json` files. If a target's WAF intercepts a 404 and serves an HTML page, the engine safely drops it.
-4. **Phase 4 (Parallel AST Parsing)**
-   All discovered paths are fed into the bounded thread pool executor. JavaScript files are chunked and streamed to the Node.js Daemons for deep AST traversal. Any newly discovered `.map` files are dynamically pushed back into the thread queue in real-time. Finally, the raw output is atomically written to a `.jsonl` file and compiled into a beautifully formatted `scan_result.json` matrix.
+We maintain a rigorous test suite of **178 tests** covering unit logic, concurrent file locks, full integration routing, live HTTP downloads, and chaotic failure modes.
+
+Run the offline unit and integration tests:
+```bash
+uv run pytest tests/ --ignore=tests/test_live_internet.py -v
+```
+
+Run the brutal chaos, fuzzer, and process leak tests:
+```bash
+uv run pytest tests/test_brutal.py -v
+```
+
+Run all tests including live network integration:
+```bash
+uv run pytest tests/ -v
+```
 
 ---
 

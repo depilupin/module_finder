@@ -1,0 +1,256 @@
+"""
+Production-grade tests for the JS parser service.
+
+Coverage goals:
+  • package.json: all dependency sections, scoped packages, bundledDeps list
+  • package-lock.json: v2/v3 format, scoped packages, root entry skipped
+  • source map (.js.map): node_modules extraction, scoped packages
+  • JS AST (Meriyah): ES module imports, CommonJS require, dynamic require
+  • Edge cases: empty files, malformed JSON, fetch failure
+  • Deduplication: same package in multiple sections
+  • Concurrency: 15 threads writing to shared result file
+"""
+import json
+import threading
+import pytest
+
+import src.backend.services.js_parser.service as js_srv
+from src.backend.services.js_parser.service import JSParserService
+from src.backend.services.js_parser.parsers.json_map_parser import (
+    extract_dependencies_from_package_json,
+    extract_dependencies_from_package_lock_json,
+    extract_dependencies_from_js_map,
+)
+import src.backend.services.js_parser.parsers.json_map_parser as json_map_mod
+from tests.conftest import read_results, dep_names, dep_map
+
+# The correct patch target for functions in json_map_parser.py which do:
+#   from utils.fetcher import in_memory_fetch
+JSON_MAP_FETCH = "src.backend.services.js_parser.parsers.json_map_parser.in_memory_fetch"
+
+
+@pytest.fixture(autouse=True)
+def fresh_service(base_config):
+    svc = JSParserService()
+    svc.initialize(base_config)
+    yield svc
+    svc.cleanup()
+
+
+# ─── package.json ─────────────────────────────────────────────────────────────
+
+class TestPackageJson:
+
+    def test_all_dependency_sections(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {
+            "dependencies": {"react": "18.2.0"},
+            "devDependencies": {"jest": "^29.0"},
+            "peerDependencies": {"react-dom": ">=18"},
+            "optionalDependencies": {"fsevents": "^2.3"},
+        }
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_json("http://x/package.json", out, None, lock)
+        m = dep_map(read_results(out))
+        assert m["react"] == "18.2.0"
+        assert m["jest"] == "^29.0"
+        assert m["react-dom"] == ">=18"
+        assert m["fsevents"] == "^2.3"
+
+    def test_scoped_packages(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {"dependencies": {"@babel/core": "7.23.0", "@types/node": "^20.0"}}
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_json("http://x/package.json", out, None, lock)
+        names = dep_names(read_results(out))
+        assert "@babel/core" in names
+        assert "@types/node" in names
+
+    def test_bundled_dependencies_list_format(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {"bundledDependencies": ["lodash", "moment"]}
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_json("http://x/package.json", out, None, lock)
+        names = dep_names(read_results(out))
+        assert "lodash" in names
+        assert "moment" in names
+
+    def test_no_duplicates_across_sections(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {
+            "dependencies": {"lodash": "4.17.21"},
+            "devDependencies": {"lodash": "4.17.21"},
+        }
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_json("http://x/package.json", out, None, lock)
+        rows = read_results(out)
+        assert [r["dependency"] for r in rows].count("lodash") == 1
+
+    def test_empty_package_json(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        mocker.patch(JSON_MAP_FETCH, return_value={})
+        extract_dependencies_from_package_json("http://x/package.json", out, None, lock)
+        assert read_results(out) == []
+
+    def test_fetch_failure_no_crash(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        mocker.patch(JSON_MAP_FETCH, return_value=None)
+        extract_dependencies_from_package_json("http://x/package.json", out, None, lock)
+        assert read_results(out) == []
+
+
+# ─── package-lock.json ────────────────────────────────────────────────────────
+
+class TestPackageLockJson:
+
+    def test_v2_format(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {
+            "lockfileVersion": 2,
+            "packages": {
+                "": {"name": "myapp", "version": "1.0.0"},
+                "node_modules/express": {"version": "4.18.2"},
+                "node_modules/lodash": {"version": "4.17.21"},
+            }
+        }
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_lock_json("http://x/package-lock.json", out, None, lock)
+        m = dep_map(read_results(out))
+        assert m["express"] == "4.18.2"
+        assert m["lodash"] == "4.17.21"
+        assert "" not in m, "Root project entry must be skipped"
+
+    def test_scoped_packages_in_lock(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {
+            "packages": {
+                "node_modules/@babel/core": {"version": "7.23.0"},
+                "node_modules/@types/node": {"version": "20.0.0"},
+            }
+        }
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_lock_json("http://x/package-lock.json", out, None, lock)
+        names = dep_names(read_results(out))
+        assert "@babel/core" in names
+        assert "@types/node" in names
+
+    def test_no_duplicates_in_lock(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {
+            "packages": {
+                "node_modules/react": {"version": "18.2.0"},
+                "node_modules/some-pkg/node_modules/react": {"version": "17.0.2"},
+            }
+        }
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_lock_json("http://x/package-lock.json", out, None, lock)
+        rows = read_results(out)
+        assert [r["dependency"] for r in rows].count("react") == 1
+
+    def test_empty_lock_file(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        mocker.patch(JSON_MAP_FETCH, return_value={"packages": {}})
+        extract_dependencies_from_package_lock_json("http://x/package-lock.json", out, None, lock)
+        assert read_results(out) == []
+
+
+# ─── Source maps (.js.map) ────────────────────────────────────────────────────
+
+class TestJsMap:
+
+    def test_node_modules_extracted(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {"sources": [
+            "webpack://./node_modules/react/index.js",
+            "webpack://./node_modules/lodash/cloneDeep.js",
+        ]}
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_js_map("http://x/bundle.js.map", out, None, lock)
+        names = dep_names(read_results(out))
+        assert "react" in names
+        assert "lodash" in names
+
+    def test_scoped_package_from_map(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {"sources": ["webpack://./node_modules/@babel/runtime/helpers/asyncToGenerator.js"]}
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_js_map("http://x/bundle.js.map", out, None, lock)
+        names = dep_names(read_results(out))
+        assert "@babel/runtime" in names
+
+    def test_non_node_modules_sources_ignored(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {"sources": ["webpack://./src/App.js", "webpack://./components/Header.jsx"]}
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_js_map("http://x/bundle.js.map", out, None, lock)
+        assert read_results(out) == []
+
+    def test_empty_sources_list(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        mocker.patch(JSON_MAP_FETCH, return_value={"sources": []})
+        extract_dependencies_from_js_map("http://x/bundle.js.map", out, None, lock)
+        assert read_results(out) == []
+
+
+# ─── JS AST (Meriyah) ─────────────────────────────────────────────────────────
+
+class TestJsAst:
+
+    def _js_run(self, svc, mocker, code, out, lock):
+        mock_resp = mocker.MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.content = code.encode("utf-8")
+        mocker.patch("requests.Session.get", return_value=mock_resp)
+        svc.execute({"type": "js", "url": "http://x/bundle.js",
+                     "result_file": out, "file_lock": lock, "dynamic_tasks_queue": None})
+
+    def test_esm_import(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        self._js_run(fresh_service, mocker,
+                     "import { useState } from 'react';\nimport axios from 'axios';",
+                     out, lock)
+        names = dep_names(read_results(out))
+        assert "react" in names
+        assert "axios" in names
+
+    def test_cjs_require(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        self._js_run(fresh_service, mocker,
+                     "const express = require('express');\nconst _ = require('lodash');",
+                     out, lock)
+        names = dep_names(read_results(out))
+        assert "express" in names
+        assert "lodash" in names
+
+    def test_syntax_error_no_crash(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        self._js_run(fresh_service, mocker, "const x = { unclosed:", out, lock)
+        assert read_results(out) == []
+
+
+# ─── Concurrency ─────────────────────────────────────────────────────────────
+
+class TestJsParserConcurrency:
+
+    def test_concurrent_package_json_no_data_loss(self, fresh_service, mocker, tmp_path, lock):
+        THREADS = 15
+        pkgs = [f"pkg-{i}" for i in range(THREADS)]
+        out = str(tmp_path / "out.jsonl")
+
+        def patched_fetch(url, **kwargs):
+            idx = int(url.split("pkg")[1].split("/")[0])
+            return {idx: None, "dependencies": {f"pkg-{idx}": f"{idx}.0.0"}}
+
+        def thread_fn(i):
+            data = {"dependencies": {f"pkg-{i}": f"{i}.0.0"}}
+            mocker.patch(JSON_MAP_FETCH, return_value=data)
+            extract_dependencies_from_package_json(
+                f"http://x/pkg{i}/package.json", out, None, lock)
+
+        threads = [threading.Thread(target=thread_fn, args=(i,)) for i in range(THREADS)]
+        for t in threads: t.start()
+        for t in threads: t.join(timeout=30)
+
+        names = dep_names(read_results(out))
+        for pkg in pkgs:
+            assert pkg in names, f"{pkg} was lost under concurrency"

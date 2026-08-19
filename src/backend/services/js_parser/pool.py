@@ -7,48 +7,92 @@ log = get_logger()
 
 class NodePool:
     def __init__(self, pool_size=15):
+        self.pool_size = pool_size
         self.pool = queue.Queue(maxsize=pool_size)
         self.procs = []
-        js_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parsers", "js_parser.js")
-        
+        self._js_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parsers", "js_parser.js")
+
         for _ in range(pool_size):
-            p = subprocess.Popen(["node", js_script, "--daemon"], 
-                                 stdin=subprocess.PIPE, 
-                                 stdout=subprocess.PIPE, 
-                                 text=True, bufsize=1)
+            p = self._spawn()
             self.procs.append(p)
             self.pool.put(p)
 
-    def acquire(self):
-        return self.pool.get()
+    def _spawn(self):
+        return subprocess.Popen(
+            ["node", self._js_script, "--daemon"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            bufsize=1
+        )
+
+    def acquire(self, timeout=60):
+        """Acquire a Node.js daemon from the pool.
+
+        Raises RuntimeError if no worker becomes available within *timeout* seconds,
+        preventing callers from blocking indefinitely when all daemons have crashed.
+        """
+        try:
+            return self.pool.get(timeout=timeout)
+        except queue.Empty:
+            raise RuntimeError(
+                f"NodePool.acquire: no worker available after {timeout}s – "
+                "all Node.js daemons may have crashed."
+            )
 
     def release(self, p):
         self.pool.put(p)
 
     def recreate(self, old_p):
+        """Kill a dead/hung Node.js process, spawn a replacement, and add it to the pool.
+
+        The replacement is placed back into the pool queue so the next caller
+        can use it immediately. The caller must NOT call release() after recreate().
+        """
         try:
             old_p.stdin.close()
-            old_p.terminate()
-            old_p.wait(timeout=1)
         except Exception:
             pass
-        
+        try:
+            old_p.terminate()
+            old_p.wait(timeout=2)
+        except Exception:
+            try:
+                old_p.kill()
+                old_p.wait()
+            except Exception:
+                pass
+
         if old_p in self.procs:
             self.procs.remove(old_p)
-            
-        js_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parsers", "js_parser.js")
-        new_p = subprocess.Popen(["node", js_script, "--daemon"], 
-                             stdin=subprocess.PIPE, 
-                             stdout=subprocess.PIPE, 
-                             text=True, bufsize=1)
+
+        new_p = self._spawn()
         self.procs.append(new_p)
+        # Put the replacement back in the pool so subsequent callers don't block
+        self.pool.put(new_p)
         return new_p
 
     def shutdown(self):
-        for p in self.procs:
+        """Drain the pool queue and terminate only idle processes.
+
+        Processes currently held by a worker thread are left for that thread to
+        handle; killing them here would cause write-to-closed-pipe errors.
+        """
+        idle = []
+        while True:
+            try:
+                idle.append(self.pool.get_nowait())
+            except queue.Empty:
+                break
+
+        for p in idle:
             try:
                 p.stdin.close()
                 p.terminate()
-                p.wait(timeout=1)
-            except Exception as e:
-                log.warning(f"Failed to cleanly terminate Node daemon process: {e}")
+                p.wait(timeout=2)
+            except Exception:
+                try:
+                    p.kill()
+                    p.wait()
+                except Exception as e:
+                    log.warning(f"Failed to cleanly terminate Node daemon process: {e}")
