@@ -18,13 +18,17 @@ class NodePool:
             self.pool.put(p)
 
     def _spawn(self):
-        return subprocess.Popen(
-            ["node", self._js_script, "--daemon"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1
-        )
+        try:
+            return subprocess.Popen(
+                ["node", self._js_script, "--daemon"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                bufsize=1
+            )
+        except Exception as e:
+            log.error(f"Failed to spawn Node.js daemon: {e}")
+            return None
 
     def acquire(self, timeout=60):
         """Acquire a Node.js daemon from the pool.
@@ -73,19 +77,19 @@ class NodePool:
         return new_p
 
     def shutdown(self):
-        """Drain the pool queue and terminate only idle processes.
-
-        Processes currently held by a worker thread are left for that thread to
-        handle; killing them here would cause write-to-closed-pipe errors.
-        """
-        idle = []
-        while True:
+        """Drain the pool queue and forcefully terminate all processes (active and idle)."""
+        # Empty the queue so no other thread can acquire one while shutting down
+        while not self.pool.empty():
             try:
-                idle.append(self.pool.get_nowait())
+                self.pool.get_nowait()
             except queue.Empty:
                 break
 
-        for p in idle:
+        # BUG-22 FIX: Terminate ALL processes we spawned, not just idle ones.
+        # This prevents active daemons from leaking as zombies when Ctrl+C is pressed.
+        for p in self.procs:
+            if p is None:
+                continue
             try:
                 p.stdin.close()
                 p.terminate()

@@ -3,8 +3,24 @@ Shared fixtures and config for all module_finder tests.
 """
 import os
 import json
+import shutil
 import threading
 import pytest
+
+require_node = pytest.mark.skipif(
+    shutil.which("node") is None,
+    reason="Node.js is not installed on this host (runs inside Docker container)"
+)
+
+require_php = pytest.mark.skipif(
+    shutil.which("php") is None,
+    reason="PHP CLI is not installed on this host (runs inside Docker container)"
+)
+
+require_java = pytest.mark.skipif(
+    shutil.which("java") is None or shutil.which("javac") is None,
+    reason="Java/Javac JDK is not installed on this host (runs inside Docker container)"
+)
 
 
 @pytest.fixture(scope="session")

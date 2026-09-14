@@ -4,6 +4,27 @@ import base64
 import libcst as cst
 from libcst.metadata import PositionProvider
 
+KNOWN_PYTHON_NAMESPACES = {
+    "google",         # google.cloud, google.auth, google.protobuf
+    "azure",          # azure.identity, azure.storage, azure.mgmt
+    "amazon", "aws",  # aws.cdk, amazon.ion
+    "oslo",           # OpenStack libraries (oslo.config, oslo.log)
+    "zope",           # zope.interface, zope.component
+    "sphinxcontrib",  # sphinxcontrib.htmlhelp
+    "plone",          # plone.app, plone.rest
+    "ckanext",        # ckanext.spatial
+    "repoze",         # repoze.who, repoze.what
+    "paste",          # paste.deploy
+}
+
+def resolve_python_package(full_name: str) -> str:
+    if not full_name:
+        return ""
+    parts = full_name.split(".")
+    if len(parts) >= 2 and parts[0] in KNOWN_PYTHON_NAMESPACES:
+        return f"{parts[0]}-{parts[1]}"
+    return parts[0]
+
 class DependencyExtractor(cst.CSTVisitor):
     METADATA_DEPENDENCIES = (PositionProvider,)
 
@@ -16,7 +37,9 @@ class DependencyExtractor(cst.CSTVisitor):
             import libcst.helpers as helpers
             name = helpers.get_full_name_for_node(alias.name)
             if name:
-                self.dependencies.add(name.split('.')[0])
+                pkg = resolve_python_package(name)
+                if pkg:
+                    self.dependencies.add(pkg)
         return False
 
     def visit_ImportFrom(self, node: "cst.ImportFrom"):
@@ -24,8 +47,11 @@ class DependencyExtractor(cst.CSTVisitor):
             import libcst.helpers as helpers
             name = helpers.get_full_name_for_node(node.module)
             if name:
-                self.dependencies.add(name.split('.')[0])
+                pkg = resolve_python_package(name)
+                if pkg:
+                    self.dependencies.add(pkg)
         return False
+
 
 def parse_python(source_code, source_url):
     try:

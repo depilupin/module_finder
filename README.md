@@ -1,64 +1,85 @@
 # Module Finder v2.5 (Enterprise Edition)
 
-**Module Finder v2** is a highly concurrent, zero-disk I/O recon and client-side dependency extraction framework. Developed exclusively for **Thread Security™**, it acts as an ultra-fast crawler and multi-language AST parser to discover exposed module dependencies, source maps, framework annotations, and root configuration files across distributed infrastructure.
+**Module Finder v2.5** is a high-performance, zero-disk I/O recon and client-side dependency extraction framework. Developed exclusively for **Thread Security™**, it acts as an ultra-fast crawler, multi-language AST parser, and software supply chain intelligence engine. It discovers exposed module dependencies, source maps, framework annotations, root configuration files, dependency confusion opportunities, and known CVEs across distributed infrastructure.
 
-Unlike traditional security scanners that download files to disk and parse them sequentially, Module Finder v2 leverages an asynchronous IPC pipeline, multi-language "hot" daemon pooling, and lossless chunking to analyze massive JavaScript bundles, PHP source files, Python scripts, Java files, and WordPress manifests in real-time, operating entirely in memory.
+Unlike traditional security scanners that download files to disk and parse them sequentially, Module Finder v2.5 leverages an asynchronous IPC pipeline, multi-language hot daemon pooling, lossless Base64 chunking, a resilient 3-stage network guard, and a 4-tier Dependency Confusion triage engine—operating entirely in memory.
 
 ---
 
 ## ⚡ Core Architecture Details
 
 ### 1. Multi-Language Zero-Disk I/O Pipeline
-The single biggest bottleneck in high-speed scanning is disk I/O latency. To eliminate this, Module Finder completely bypasses temporary files:
-- **Base64 Payload Chunking**: Files downloaded by the Python backend are immediately encoded in Base64 and chunked into exact 1MB payloads.
-- **Asynchronous IPC**: These payloads are piped directly over `stdin` into background daemon processes.
-- **Memory-Safe Execution**: The daemons buffer these chunks natively in memory, decode them back to UTF-8 losslessly, parse the AST, and return extracted dependencies via `stdout` without a single byte ever touching the physical disk.
+Disk I/O latency is completely eliminated during scanning:
+- **Base64 Payload Chunking**: Discovered files are downloaded into memory, Base64-encoded, and streamed in 1MB chunks directly over `stdin` into daemon interpreters.
+- **In-Memory AST Parsing**: Daemons (Node.js, PHP, Java, Python) parse ASTs directly in memory and return structured dependencies over `stdout` without touching physical storage.
 
-### 2. Hot Daemon Pooling
-Spawning a new interpreter process (Node, Python, PHP, Java) for every discovered file incurs massive initialization overhead.
-- Module Finder implements a **Hot Daemon Pool** (scalable via configuration).
-- These engines are spawned once at startup and run indefinitely in the background.
-- A thread-safe Python `Queue` (the `IPCPool` class) manages the checkout, lease, and recovery of these daemons.
+### 2. Hot Daemon Pooling & IPC Recovery
+Spawning interpreters per file is eliminated through pre-warmed daemon pools:
+- Hot pools are initialized at startup (`NodePool` for Meriyah, `IPCPool` for LibCST, PHP-Parser, and JavaParser).
+- **Chaos Shield**: If a daemon terminates unexpectedly (SIGKILL, segfault, or syntax panic), the pool automatically discards the dead process and spawns a fresh replacement without leaking resources or halting the scan.
 
-### 3. Chaos Shield (Self-Healing Reliability)
-AST parsers are susceptible to crashes, segmentation faults (e.g., LibCST segfaults on 10,000+ nested parentheses), or memory leaks under fuzzed inputs.
-- The pool manager continuously monitors daemon health during execution using active process polling (`proc.poll()`).
-- If a daemon terminates unexpectedly (such as from a SIGKILL, segfault, or syntax panic), the engine intercepts the exit, discards the dead slot, and automatically spawns a fresh replacement daemon without leaking resources or interrupting the pipeline.
+### 3. Phase 5: Supply Chain & Registry Enrichment Engine
+After AST extraction completes, Module Finder executes an automated deduplication and enrichment phase:
+- **Deduplication**: Aggregates tens of thousands of raw import statements down to unique `(ecosystem, package, version)` tuples.
+- **Zero-Cost Standard Library Pre-Filtering**: 40 Node.js core modules (`fs`, `path`, `http`, `crypto`, etc.), Python stdlib modules (`sys.stdlib_module_names`), and Java standard libraries (`java.*`, `javax.*`) resolve locally to `STDLIB_OR_LOCAL` with **0 network calls**.
+- **Canonical PyPI Import Mapping**: Automatically normalizes ~90 common Python module mismatches (e.g., `cv2` $\rightarrow$ `opencv-python`, `PIL` $\rightarrow$ `pillow`, `yaml` $\rightarrow$ `pyyaml`, `sklearn` $\rightarrow$ `scikit-learn`).
+- **4-Tier Dependency Confusion Triage (1.C)**:
+  - `PUBLIC`: Claimed and published on official public registries (npm, PyPI, Maven, Packagist).
+  - `UNCLAIMED_PUBLIC` (**CRITICAL**): Unscoped 404 package name. Vulnerable to public namespace pre-emption/takeover!
+  - `SCOPED_PRIVATE_UNCLAIMED_ORG` (**HIGH**): Scoped package (e.g. `@corp/billing`), but the npm organization scope is unregistered and can be claimed by an attacker.
+  - `SCOPED_PRIVATE_CLAIMED_ORG` (**LOW/SAFE**): Scoped package owned and protected by the enterprise organization.
+  - `STDLIB_OR_LOCAL` (**INFO**): Built-in runtime modules or local relative source files.
+- **OSV.dev Open Vulnerability Correlation (1.D)**:
+  - Batch queries `POST https://api.osv.dev/v1/querybatch` for public versioned packages to correlate known CVEs and GHSAs.
+  - **Zero Leakage of Private Packages**: Unclaimed and internal private packages are strictly omitted from OSV queries to prevent leaking internal package names.
+- **Multi-Tier Rate Limiting & 7-Day Persistent Cache**:
+  - Per-registry token-bucket rate limits (npm: 50/s, PyPI: 20/s, Packagist: 20/s, Maven: 10/s).
+  - Atomic JSON disk cache (`.cache/registry_cache.json`) with thread safety and configurable 7-day TTL.
 
-### 4. Selective Parser Scaling
-Users can run specific extractors depending on their target landscape.
-- Configurable directly from the **TUI Prompts** or in `config.json` via the `extractor.enabled_services` option (e.g. `["php", "python"]` to skip JavaScript).
-- Skipped URLs are filtered during routing, preventing unneeded daemons from spawning.
+### 4. 6-Point Quality & False-Positive Elimination Shields
+Eliminates junk dependencies and noise commonly found in client-side bundles:
+1. **HTML Error / SPA Catch-All Rejection**: `is_html_or_xml()` drops HTML 404/SPA pages returned for `/requirements.txt`, `/pom.xml`, or manifests. Enforces strict PEP 508 operators (`==`, `>=`, `<=`, `~=`, `!=`, `<`, `>`) and rejects HTML attributes (`href="https://..."`, `rel="stylesheet"`, `class="..."`, `d="M3.75..."`, `<!-- ... -->`).
+2. **Client-Side Template Blacklist**: Filters `.tpl`, `.hbs`, `.handlebars`, `.mustache`, `.ejs`, `.pug`, `.tmpl` files compiled inside frontend bundles (e.g. SuiteCommerce `shopping-templates.js`).
+3. **AMD Pseudomodules & Internal Module Filter**: Blocks `exports`, `require`, `module`, `this`, `self`, `global`, `window`. Tracks locally defined modules in `define("module/name", ...)` and filters unscoped multi-slash paths (`vault/adapters/auth-config/_base`, `core/components/alert-inline`).
+4. **Dot-Separated Class & Model Filter**: Blocks dot-separated PascalCase identifiers (`LiveOrder.Model`, `Cart.Detailed.View`, `Handlebars.CompilerNameLookup`) and template placeholders (`{Your neeeded plugin}`).
+5. **License Comment Sanitizer**: Filters license banner noise (e.g. Font Awesome `Free 6.7.2` $\rightarrow$ `@fortawesome/fontawesome-free`), strips trailing hyphens (`nr-loader-full-`), and validates strict semver.
+6. **Executable Script Isolation**: Restricts HTML script extraction strictly to JavaScript MIME types, explicitly skipping `__NEXT_DATA__`, `__NUXT_DATA__`, `application/json`, and tutorial blog posts.
+
+### 5. Resilient 3-Stage NetGuard Cascade
+Replaces fragile ICMP ping and single-port probes with a 3-tier cascade:
+1. `1.1.1.1:443` (Cloudflare HTTPS)
+2. `cloudflare.com:443` (Local OS DNS proxy for corporate VPNs)
+3. `8.8.8.8:53` (Google DNS fallback)
+Automatically pauses HTTP fetchers when connectivity drops and resumes seamlessly when restored.
 
 ---
 
 ## 📊 Capabilities & Target Matrix
 
-| Language/Target | Hot Daemon Parser | Supported Manifests & File Types |
-| :--- | :--- | :--- |
-| **JavaScript / Node** | Meriyah ES6 parser (Node.js) | `package.json`, `package-lock.json`, `.js` (ESM/CJS), `.js.map`, inline HTML script tags |
-| **PHP** | `nikic/php-parser` daemon (PHP) | `composer.json`, `composer.lock`, `.php` (namespaces, `use`, `require`, `include`) |
-| **Python** | LibCST concrete tree parser (Python) | `requirements.txt`, `pyproject.toml`, `Pipfile`, `Pipfile.lock`, `.py` (imports, futures) |
-| **Java** | `javaparser` engine daemon (Java) | `pom.xml` (Maven), `build.gradle`, `build.gradle.kts`, `.java` (framework annotations, imports) |
-| **WordPress** | Regex WP-Specific Routing | `wp-includes/version.php` (Core), plugin `readme.txt`, theme `style.css` |
+| Language / Target | Daemon Parser | Manifests & File Types Supported | Supply Chain Intelligence |
+| :--- | :--- | :--- | :--- |
+| **JavaScript / Node** | Meriyah ES6 parser (Node.js) | `package.json`, `package-lock.json`, `.js` (ESM/CJS), `.js.map`, inline scripts | npm Registry + Org Scope Check + OSV.dev |
+| **Python** | LibCST concrete tree parser (Python) | `requirements.txt`, `pyproject.toml`, `Pipfile`, `Pipfile.lock`, `.py` | PyPI API + Canonical Mapping + OSV.dev |
+| **PHP** | `nikic/php-parser` daemon (PHP) | `composer.json`, `composer.lock`, `.php` (namespaces, `use`, `require`) | Packagist API + Vendor Search + OSV.dev |
+| **Java** | `javaparser` engine daemon (Java) | `pom.xml` (Maven), `build.gradle`, `build.gradle.kts`, `.java` | Maven Central Solr (`fc:`) + OSV.dev |
+| **WordPress** | Core & Regex Routing | `wp-includes/version.php` (Core), plugin `readme.txt`, theme `style.css` | SVN Version Sanitizer + WP Plugin Directory |
 
 ---
 
 ## ⚙️ Prerequisites
 
-The framework requires **Python 3.13+**, **Node.js**, **PHP**, **Java (javac)**, and several Go-based recon tools to be available in your system `$PATH`:
+- **Python** $\ge$ 3.13
+- **uv** (Ultra-fast Python package and project manager)
+- **Node.js** $\ge$ 18 (for the Meriyah AST pool)
+- **PHP** $\ge$ 8.1 & **Composer** (for the PHP AST pool)
+- **Java JDK** $\ge$ 17 (for compiling/running the Java AST daemon)
+- Recon tools in `$PATH`: **subfinder**, **httpx-toolkit**, **katana**
 
-- **uv** (Python package manager — replaces pip/venv)
-- **Node.js** ≥ 18 (for the Meriyah AST pool)
-- **PHP** ≥ 8.1 (for the PHP parser pool)
-- **Java JDK** ≥ 17 (for compiling/running the Java parser daemon)
-- **subfinder** (Subdomain enumeration)
-- **httpx-toolkit** (Alive host checking)
-- **katana** (Web crawling and spidering)
+*(All tools and runtimes are pre-installed in the official Dockerfile).*
 
 ---
 
-## 📦 Installation
+## 📦 Installation & Setup
 
 ```bash
 # 1. Clone the repository
@@ -67,70 +88,91 @@ git clone <repo-url> && cd module_finder
 # 2. Sync all Python dependencies
 uv sync
 
-# 3. Compile the Java AST Daemon and pull PHP dependencies
-#    (These run automatically on first execution, but can be pre-built)
+# 3. Compile the Java AST Daemon and pull JS/PHP dependencies
+#    (Automated on first run, or pre-built manually)
 cd src/backend/services/js_parser && npm install && cd -
-cd src/backend/services/php_parser && composer install && cd -
+cd src/backend/services/php_parser && composer install --no-dev --optimize-autoloader && cd -
 ```
 
 ---
 
 ## 🚀 Usage
 
-### Option A — Local TUI execution (using uv)
-
+### Option A — Local Execution (via uv)
 ```bash
 uv run module-finder
 ```
 
-### Option B — Docker container execution (Zero local dependencies)
-
-For extreme portability and zero system-level installation of PHP, Java JDK, Node.js, subfinder, httpx, and katana, you can build and run using Docker:
+### Option B — Containerized Execution (Docker)
+Pre-packages all 4 language runtimes, compilers, and Go recon tools into a single container:
 
 ```bash
-# 1. Build the Docker image (pre-caches dependencies and pre-compiles daemons)
+# 1. Build the Docker image
 docker build -t module-finder .
 
-# 2. Run the TUI interactively (binds the output directory to persist results)
-docker run -it --rm -v $(pwd)/output:/app/output module-finder
-
-# 3. Or run the test suites directly inside the containerized environment
-docker run --rm module-finder pytest tests/ --ignore=tests/test_live_internet.py -v
+# 2. Run interactively with persistent output and cache mounts
+mkdir -p output .cache
+docker run -it --rm -v $(pwd)/output:/app/output -v $(pwd)/.cache:/app/.cache module-finder
 ```
 
-### Operational Modes
-
-1. **Full Target (Domain)**
-   Provide a root domain. The engine runs the full pipeline: Subdomain enumeration (`subfinder`) ──> Alive check (`httpx`) ──> Crawl (`katana`) ──> AST Parsing.
-2. **Live Hosts (Alive Subdomains)**
-   Provide a text file containing alive subdomains. Skips subdomain enumeration and jumps straight to crawling.
-3. **Direct Parse (Paths)**
-   Provide a text file containing direct URLs (JS, PHP, Py, Java, XML). Skips all recon and immediately begins the AST/manifest parsing pipeline.
-4. **Domain List**
-   Provide a text file containing multiple root domains. The engine loops through each, isolates outputs, and generates individual report directories.
+### Feeding Input Files into Docker
+When using Mode 2 (Alive Subdomains), Mode 3 (Target URLs), or Mode 4 (Domain List):
+1. Place your text file (e.g. `domains.txt`) into your host's `./output/` directory.
+2. The file is mounted at `/app/output/domains.txt`.
+3. Enter `/app/output/domains.txt` at the CLI prompt.
 
 ---
 
-## 🧪 Testing
+## 📑 Output Formats
 
-We maintain a rigorous test suite of **178 tests** covering unit logic, concurrent file locks, full integration routing, live HTTP downloads, and chaotic failure modes.
-
-Run the offline unit and integration tests:
-```bash
-uv run pytest tests/ --ignore=tests/test_live_internet.py -v
+### 1. Interactive Terminal Summary
+```text
+┌───────────────────────┬─────────────┬────────┬─────────┬────────────────────────┬────────────────┐
+│ Category              │ Unique Deps │ Public │ Private │ Hijack Risk (Crit/High)│ Vulnerabilities│
+├───────────────────────┼─────────────┼────────┼─────────┼────────────────────────┼────────────────┤
+│ package_lock_manifest │ 120         │ 120    │ 0       │ 0                      │ 2 (HIGH)       │
+│ js_ast                │ 45          │ 42     │ 3       │ 1 (CRITICAL)           │ 0              │
+│ python_package        │ 18          │ 18     │ 0       │ 0                      │ 0              │
+│ wp_core               │ 1           │ 1      │ 0       │ 0                      │ 0              │
+└───────────────────────┴─────────────┴────────┴─────────┴────────────────────────┴────────────────┘
+🚨 CRITICAL ALERT: 1 packages are UNCLAIMED on public registries!
 ```
 
-Run the brutal chaos, fuzzer, and process leak tests:
-```bash
-uv run pytest tests/test_brutal.py -v
+### 2. JSON Export (`scan_result.json`)
+Every dependency record includes supply chain classification and correlated vulnerabilities:
+```json
+{
+  "dependency": "billing-internal-sdk",
+  "version": "1.0.0",
+  "type": "js",
+  "filename": "https://example.com/assets/app.js",
+  "isPublic": false,
+  "confusionRisk": "UNCLAIMED_PUBLIC",
+  "vulnerabilities": []
+}
 ```
 
-Run all tests including live network integration:
+---
+
+## 🧪 Testing & Verification
+
+We maintain a suite of **211+ tests** covering unit parsers, concurrency locks, IPC chaos, NetGuard resilience, Dependency Confusion triage, and OSV correlation:
+
 ```bash
+# Run offline unit and service tests
+uv run pytest tests/core/ tests/services/ -v
+
+# Run pipeline integration tests
+uv run pytest tests/integration/test_pipeline_integration.py -v
+
+# Run brutal chaos, daemon fuzzing, and process leak tests
+uv run pytest tests/integration/test_brutal.py -v
+
+# Run full test suite
 uv run pytest tests/ -v
 ```
 
 ---
 
-> **Confidentiality Notice:** 
-> *This software is a proprietary and confidential official product of Thread Security™. Licensed for internal enterprise usage. Reverse engineering or unauthorized distribution is strictly prohibited under the Intellectual Property Agreement (Section 4).*
+> **Confidentiality Notice:**  
+> *This software is a proprietary product developed for Thread Security™. Licensed for authorized enterprise security assessments. Unauthorized reproduction, distribution, or reverse engineering is strictly prohibited.*

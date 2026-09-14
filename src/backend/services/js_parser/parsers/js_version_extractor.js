@@ -1,6 +1,38 @@
 const fs = require("fs");
 const path = require("path");
 
+// Top 60 most common 2-3 letter npm packages
+const TOP_SHORT_NPM_PACKAGES = new Set([
+  "ws", "qs", "ms", "co", "ip", "is", "me", "du", "rm", "cp", "mv",
+  "got", "ora", "ejs", "del", "tar", "nan", "tap", "ava", "box", "pad",
+  "rim", "uid", "zip", "xml", "csv", "dns", "url", "net", "tls", "ncp",
+  "cpx", "cpy", "nyc", "sem", "env", "bus", "bar", "cli", "log", "arg",
+  "run", "cmd", "dom", "css", "svg", "png", "jpg", "bin", "raw", "hex",
+  "b64", "md5", "sha", "crc", "rsa", "jwt", "key", "ssh", "ssl", "tcp",
+  "udp", "ftp", "sql", "orm", "api", "app", "dev", "doc", "lib", "src"
+]);
+
+// Known popular library identifiers that can have global .version properties
+const KNOWN_LIBRARY_GLOBAL_NAMES = new Set([
+  "react", "reactdom", "vue", "angular", "jquery", "$", "bootstrap",
+  "lodash", "_", "backbone", "moment", "dayjs", "axios", "redux",
+  "rxjs", "ember", "preact", "chart", "d3", "three", "katex",
+  "mathjax", "leaflet", "mapboxgl", "codemirror", "ace", "tinymce",
+  "ckeditor", "videojs"
+]);
+
+// Generic variables that frequently have .version property assigned in application code
+const BLOCKED_VERSION_OBJECTS = new Set([
+  "api", "config", "schema", "state", "doc", "app", "options", "data",
+  "manifest", "form", "protocol", "version", "build", "release", "self",
+  "this", "window", "global", "exports", "module", "root", "pkg", "item",
+  "node", "element", "component", "service", "model", "env", "settings",
+  "header", "request", "response", "res", "req", "user", "client", "server",
+  "db", "database", "table", "file", "util", "helper", "common", "view",
+  "page", "route", "router", "nav", "menu", "tab", "dialog", "modal",
+  "event", "action", "store", "context"
+]);
+
 // CDN patterns: captures (packageName, version)
 const CDN_PATTERNS = [
   /https?:\/\/cdn\.jsdelivr\.net\/npm\/([^@/\s]+)@?([\d.]*)/,
@@ -28,16 +60,53 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
     ast = inputAstOrObject;
   }
   const results = [];
-
   const mapsToExtract = new Set();
+  const internallyDefinedModules = new Set();
+  const knownImportedIdentifiers = new Map();
+
+  const AMD_PSEUDO_MODULES = new Set([
+    "exports", "require", "module", "global", "window", "this", "self",
+    "bold", "italic", "underline", "line-through", "system", "file", "root"
+  ]);
 
   function add(dep, version, line) {
     if (!dep || typeof dep !== "string") return;
-    dep = dep.split("?")[0].split("#")[0].trim().replace(/[?#:/]+$/, "");
-    if (dep.length <= 3) return; // skip short names
+    // Strip query strings, hashes, and any boundary punctuation
+    dep = dep.split("?")[0].split("#")[0].trim();
+    dep = dep.replace(/^[@]?[.:,;\-_/!*#]+/, (m) => m.startsWith('@') ? '@' : '').replace(/[.:,;\-_/!*#]+$/, '');
+    if (!dep) return;
 
-    // skip non-JS file/asset references
-    if (/\.(css|html|wasm|svg|png|jpg|jpeg|gif|ico|woff|woff2|ttf|eot|md)$/i.test(dep)) return; 
+    const lowerDep = dep.toLowerCase();
+
+    // 1. Skip short names unless in curated allowlist
+    if (dep.length <= 3 && !TOP_SHORT_NPM_PACKAGES.has(lowerDep)) {
+      return;
+    }
+
+    // 2. Skip AMD & common language pseudomodules
+    if (AMD_PSEUDO_MODULES.has(lowerDep)) {
+      return;
+    }
+
+    // 3. Skip template placeholder strings like {Your neeeded plugin}
+    if (/\{.*?\}/.test(dep)) {
+      return;
+    }
+
+    // 4. Skip dot-separated PascalCase identifiers / class names (e.g. LiveOrder.Model, Cart.Detailed.View)
+    if (/^[A-Z][a-zA-Z0-9]*\.[A-Z]/.test(dep)) {
+      return;
+    }
+
+    // 5. Skip modules defined internally within the same AMD bundle
+    if (internallyDefinedModules.has(dep)) {
+      return;
+    }
+
+    // 6. Skip non-JS file/asset references and client-side view templates
+    if (/\.(css|scss|sass|less|html|htm|wasm|svg|png|jpg|jpeg|gif|ico|webp|woff|woff2|ttf|eot|otf|md|markdown|tpl|hbs|handlebars|mustache|ejs|pug|dust|njk|tmpl|template|json|xml|yaml|yml|txt|csv|tsv|sql)$/i.test(dep)) {
+      return;
+    }
 
     const isLocalJs = dep.endsWith(".js") || dep.endsWith(".mjs") || dep.endsWith(".cjs") || dep.startsWith("./") || dep.startsWith("../") || dep.startsWith("/");
 
@@ -45,7 +114,6 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
        try {
            let baseUrl = sourceFilename; 
            if (baseUrl && baseUrl.startsWith("http")) {
-               // Strip query parameters and hashes from the base URL so new URL() resolves safely
                baseUrl = baseUrl.split("?")[0].split("#")[0];
                const resolved = new URL(dep, baseUrl);
                let mapUrl = resolved.href;
@@ -60,9 +128,18 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
        } catch(e) {}
        return; // DO NOT output this as a dependency!
     } else {
-        // skip internal app/plugin path aliases
-        if (/^(discourse|app|src|components|plugins|lib|@\/|~\/)/i.test(dep)) return; 
-        // skip strings containing invalid package characters
+        // 7. Unscoped npm packages cannot have 2 or more slashes (e.g. vault/adapters/auth-config/_base)
+        if (!dep.startsWith("@")) {
+          const slashes = (dep.match(/\//g) || []).length;
+          if (slashes >= 2) return;
+        }
+
+        // 8. Skip internal app/plugin/frontend/framework path aliases
+        if (/^(discourse|app|src|components|plugins|lib|models|services|hooks|views|utils|helpers|common|styles|store|routes|context|constants|features|pages|layouts|assets|static|locales|core|config|adapters|serializers|controllers|templates|mixins|modifiers|initializers|instance-initializers|macros|forms|decorators|transforms|@\/|~\/)/i.test(dep)) {
+          return;
+        }
+
+        // 9. Skip strings containing invalid package characters
         if (/[?!=$;*~]/.test(dep)) return; 
     }
 
@@ -86,9 +163,26 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
 
     const t = node.type;
 
+    // Track VariableDeclarator: const React = require("react")
+    if (t === "VariableDeclarator" && node.id?.type === "Identifier" && node.init?.type === "CallExpression") {
+      const c = node.init.callee;
+      const args = node.init.arguments || [];
+      if (c?.name === "require" && typeof args[0]?.value === "string") {
+        knownImportedIdentifiers.set(node.id.name, args[0].value);
+      }
+    }
+
     // ImportDeclaration: import x from "react"
     if (t === "ImportDeclaration" && node.source?.value) {
-      add(node.source.value, "", line(node));
+      const pkg = node.source.value;
+      add(pkg, "", line(node));
+      if (Array.isArray(node.specifiers)) {
+        for (const spec of node.specifiers) {
+          if (spec?.local?.name) {
+            knownImportedIdentifiers.set(spec.local.name, pkg);
+          }
+        }
+      }
     }
 
     // ImportExpression: import("react")
@@ -106,8 +200,11 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
         add(args[0].value, "", line(node));
       }
 
-      // define(["react", "vue"])
+      // define(["react", "vue"]) or define("module/name", ["dep1", "dep2"], ...)
       if (c?.name === "define") {
+        if (typeof args[0]?.value === "string") {
+          internallyDefinedModules.add(args[0].value);
+        }
         for (const a of args) {
           if (a.type === "ArrayExpression") {
             for (const el of a.elements || []) {
@@ -151,8 +248,27 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
     // X.version = "18.2.0"
     if (t === "AssignmentExpression" && node.left?.type === "MemberExpression" &&
       node.left.property?.name === "version" && node.left.object?.name &&
-      node.right?.value) {
-      add(node.left.object.name, String(node.right.value), line(node));
+      node.right?.value !== undefined) {
+      const objName = node.left.object.name;
+      const verVal = String(node.right.value).trim();
+
+      // Only accept if version looks like a semantic version
+      if (/^\d+(\.\d+)*(-[a-zA-Z0-9.-]+)?$/.test(verVal)) {
+        if (node.isLicenseDep || node.left.object.isLicenseDep) {
+          add(objName, verVal, line(node));
+        } else {
+          const lowerObj = objName.toLowerCase();
+          if (!BLOCKED_VERSION_OBJECTS.has(lowerObj)) {
+            if (knownImportedIdentifiers.has(objName)) {
+              const actualPkg = knownImportedIdentifiers.get(objName);
+              add(actualPkg, verVal, line(node));
+            } else if (KNOWN_LIBRARY_GLOBAL_NAMES.has(lowerObj)) {
+              const mapped = lowerObj === "$" ? "jquery" : (lowerObj === "_" ? "lodash" : lowerObj);
+              add(mapped, verVal, line(node));
+            }
+          }
+        }
+      }
     }
 
     // recurse
@@ -207,3 +323,4 @@ if (require.main === module) {
 }
 
 module.exports = { extractDependencies };
+

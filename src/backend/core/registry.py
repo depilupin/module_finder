@@ -8,3 +8,8 @@ class ServiceRegistry:
     @classmethod
     def get_service(cls, name):
         return cls._services.get(name)
+
+    @classmethod
+    def reset(cls):
+        """Clear all registered services. Intended for use in test teardown only."""
+        cls._services.clear()

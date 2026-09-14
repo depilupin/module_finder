@@ -160,16 +160,21 @@ class TestIsWpManifest:
     def test_theme_style_css(self):
         assert is_wp_manifest("https://example.com/wp-content/themes/twentytwentythree/style.css")
 
-    def test_non_wp_readme_also_matches(self):
-        # NOTE: This is the CURRENT behaviour — a plain readme.txt anywhere
-        # will be routed to WP. If this becomes a bug it should be fixed here.
-        assert is_wp_manifest("https://example.com/readme.txt")
+    def test_non_wp_readme_does_not_match(self):
+        # BUG-11 FIX: a plain readme.txt at an arbitrary path must NOT be
+        # routed to the WordPress parser. Only /wp-content/plugins/.../readme.txt
+        # is a valid WP plugin readme.
+        assert not is_wp_manifest("https://example.com/readme.txt")
 
     def test_random_php_not_matched(self):
         assert not is_wp_manifest("https://example.com/admin/dashboard.php")
 
-    def test_style_css_matches(self):
-        # style.css from any path hits WP theme parser
+    def test_arbitrary_style_css_does_not_match(self):
+        # BUG-11 FIX: style.css outside a WP themes path must NOT match.
+        assert not is_wp_manifest("https://example.com/assets/style.css")
+
+    def test_wp_theme_style_css_matches(self):
+        # style.css inside a /wp-content/themes/ path should still match.
         assert is_wp_manifest("https://example.com/wp-content/themes/astra/style.css")
 
 

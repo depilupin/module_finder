@@ -92,6 +92,21 @@ def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, outp
             _run_parsing_phase(paths_file, result_file, parsers, file_lock, config,
                                on_parsing_start, on_parsing_progress, on_parsing_error, on_interrupt)
 
+        # Phase 5: Registry Enrichment — verify isPublic for each dependency
+        if os.path.exists(result_file):
+            enrichment_enabled = config.get("enrichment", {}).get("enabled", True)
+            if enrichment_enabled:
+                on_phase("Phase 5: Registry Enrichment (isPublic verification)")
+                from src.backend.core.registry_resolver import RegistryResolver
+                on_enrichment_progress = callbacks.get("on_enrichment_progress", lambda done, total: None)
+                resolver = RegistryResolver(output_dir, config)
+                try:
+                    resolver.enrich(result_file, on_progress=on_enrichment_progress)
+                except KeyboardInterrupt:
+                    log.warning("Registry enrichment interrupted — partial results preserved.")
+                except Exception as e:
+                    log.error(f"Registry enrichment failed: {e}")
+
     finally:
         recon.cleanup()
         for p in parsers.values():
@@ -121,7 +136,12 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
             elif url.endswith(".py") or is_python_manifest(url): cat, srv = "python", "python"
             elif url.endswith(".php") or is_php_manifest(url): cat, srv = "php", "php"
             elif url.endswith(".java") or is_java_manifest(url): cat, srv = "java", "java"
-            else:                         cat, srv = "src", "js"
+            else:
+                # Discard non-source editorial/content/blog URLs from the source JS pipeline
+                path_lower = url.lower().split("?")[0]
+                if any(seg in path_lower for seg in ("/blog/", "/article/", "/post/", "/docs/", "/news/", "/author/", "/category/")):
+                    continue
+                cat, srv = "src", "js"
 
             
             if srv not in parsers:
@@ -135,7 +155,8 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
 
     dynamic_tasks_queue = queue.Queue()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS)
+    try:
         active_futures = set()
         MAX_QUEUE = MAX_WORKERS * 2
 
@@ -196,3 +217,7 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
                 last_interrupt = now
                 on_interrupt()
                 break
+    finally:
+        # BUG-21 FIX: Prevents the ThreadPoolExecutor from blocking the main thread
+        # if the user presses Ctrl+C while workers are stuck or waiting for NetGuard.
+        executor.shutdown(wait=False, cancel_futures=True)

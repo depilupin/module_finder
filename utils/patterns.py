@@ -22,4 +22,8 @@ def is_java_manifest(url):
     return url.endswith('pom.xml') or url.endswith('build.gradle') or url.endswith('build.gradle.kts')
 
 def is_wp_manifest(url):
-    return 'wp-includes/version.php' in url or 'readme.txt' in url or 'style.css' in url
+    return (
+        'wp-includes/version.php' in url
+        or ('/wp-content/plugins/' in url and url.endswith('readme.txt'))
+        or ('/wp-content/themes/' in url and url.endswith('style.css'))
+    )

@@ -3,6 +3,16 @@ output/
 
 # non incusion files
 domains.txt
+alive*.txt
+paths*.txt
+*.tmp
+*.zip
+*.tar.gz
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

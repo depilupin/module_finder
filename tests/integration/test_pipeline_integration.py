@@ -26,7 +26,7 @@ from src.backend.services.python_parser.service import PythonParserService
 from src.backend.services.java_parser.service import JavaParserService
 from src.backend.services.wordpress_parser.service import WordpressParserService
 from src.backend.core.orchestrator import _run_parsing_phase
-from tests.conftest import read_results, dep_names
+from tests.conftest import read_results, dep_names, require_php
 
 
 # ─── Fixtures ─────────────────────────────────────────────────────────────────
@@ -58,6 +58,7 @@ class TestEndToEndExtraction:
         assert "flask" in names
         assert "sqlalchemy" in names
 
+    @require_php
     def test_php_ast_end_to_end(self, services, mocker, tmp_path):
         out = tmp_path / "out.jsonl"
         lock = threading.Lock()
@@ -85,6 +86,7 @@ class TestEndToEndExtraction:
         rows = read_results(out)
         assert any(r["dependency"] == "com.google.code.gson:gson" for r in rows)
 
+    @require_php
     def test_wp_core_version_end_to_end(self, services, mocker, tmp_path):
         out = tmp_path / "out.jsonl"
         lock = threading.Lock()

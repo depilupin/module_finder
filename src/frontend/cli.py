@@ -1,6 +1,7 @@
 """
-Module Finder v2 - Rich CLI Interface
-Provides a highly interactive, validated, and visually stunning console interface.
+Module Finder v2.5 - Rich CLI Interface
+Provides a highly interactive, validated, and visually stunning console interface
+with executive KPI dashboards, dependency confusion triage alerts, and OSV correlation tables.
 """
 import os
 import json
@@ -9,10 +10,15 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt
 from rich.table import Table
+from rich.columns import Columns
+from rich.rule import Rule
+from rich.text import Text
+from rich import box
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
 from utils.logo import show_logo
 from utils.helpers import get_timestring
+from utils.net_guard import net_guard
 from src.backend.core.config import load_config
 from src.backend.core.orchestrator import run_pipeline
 from src.backend.core.reporter import generate_report
@@ -34,24 +40,20 @@ def prompt_file_path(prompt_text):
         console.print(f"[bold red][x] File not found or not a valid file: {path}[/bold red]")
 
 def display_report_table(stats):
-    """Parses grouped JSON output and displays a beautiful Rich summary Table."""
+    """Parses grouped JSON output and displays an executive KPI summary and security dashboard."""
     if not stats or not os.path.exists(stats["path"]):
         return
         
     try:
         with open(stats["path"], "r") as r:
             report_data = json.load(r)
-        
-        table = Table(title="[bold green]Dependency Scan Report[/bold green]", show_header=True, header_style="bold green")
-        table.add_column("Category", style="cyan")
-        table.add_column("Unique Dependencies", style="white", justify="right")
-        
+
         category_names = {
             "js_files": "JavaScript AST Imports", 
             "js_map_files": "JS Source Map Dependencies", 
             "package_json_files": "package.json Manifests",
             "package_lock_files": "package-lock.json Manifests", 
-            "source_files": "HTML/Junk JS Source Imports",
+            "source_files": "HTML/Inline JS Script Imports",
             "php_packages": "PHP AST & Composer Packages",
             "python_packages": "Python AST & Requirements",
             "java_packages": "Java AST & Maven Dependencies",
@@ -59,18 +61,162 @@ def display_report_table(stats):
             "wp_plugins": "WordPress Plugins",
             "wp_themes": "WordPress Themes"
         }
-        
+
+        total_public = 0
+        total_private = 0
+        total_crit_high = 0
+        total_vulns = 0
+        all_unique_names = set()
+        hijack_risks = []
+        vuln_items = []
+
+        table = Table(
+            title="[bold green]📦 Component & Manifest Dependency Breakdown[/bold green]",
+            show_header=True,
+            header_style="bold green",
+            box=box.ROUNDED,
+            border_style="dim green"
+        )
+        table.add_column("Category", style="cyan", width=30)
+        table.add_column("Unique Deps", style="white", justify="right", width=13)
+        table.add_column("Public", style="green", justify="right", width=10)
+        table.add_column("Private", style="blue", justify="right", width=10)
+        table.add_column("Hijack Risk (Crit/High)", style="bold magenta", justify="right", width=24)
+        table.add_column("Vulnerabilities", style="bold yellow", justify="right", width=16)
+
         for key, val in report_data.items():
             if val:
-                unique_deps = len({item["dependency"] for item in val if item["dependency"]})
-                table.add_row(category_names.get(key, key), str(unique_deps))
+                unique_set = {item["dependency"] for item in val if item.get("dependency")}
+                all_unique_names.update(unique_set)
+                unique_deps = len(unique_set)
+                pub = sum(1 for item in val if item.get("isPublic", True))
+                priv = len(val) - pub
+                crit_high = sum(1 for item in val if item.get("confusionRisk") in ("UNCLAIMED_PUBLIC", "SCOPED_PRIVATE_UNCLAIMED_ORG"))
+                vuln_count = sum(len(item.get("vulnerabilities", [])) for item in val)
+
+                total_public += pub
+                total_private += priv
+                total_crit_high += crit_high
+                total_vulns += vuln_count
+
+                # Collect high risk items for dedicated alert cards
+                for item in val:
+                    risk = item.get("confusionRisk")
+                    if risk in ("UNCLAIMED_PUBLIC", "SCOPED_PRIVATE_UNCLAIMED_ORG"):
+                        hijack_risks.append(item)
+                    for v in item.get("vulnerabilities", []):
+                        vuln_items.append((item, v))
+
+                crit_high_str = f"[bold red]{crit_high}[/bold red]" if crit_high > 0 else "[dim green]0[/dim green]"
+                vuln_str = f"[bold red]{vuln_count}[/bold red]" if vuln_count > 0 else "[dim green]0[/dim green]"
+
+                table.add_row(category_names.get(key, key), str(unique_deps), str(pub), str(priv), crit_high_str, vuln_str)
                 
         table.add_section()
-        table.add_row("[bold yellow]Total Extracted Entries[/bold yellow]", str(stats["total"]), style="bold yellow")
+        crit_high_total_str = f"[bold red]{total_crit_high}[/bold red]" if total_crit_high > 0 else "[green]0[/green]"
+        vuln_total_str = f"[bold red]{total_vulns}[/bold red]" if total_vulns > 0 else "[green]0[/green]"
+        table.add_row(
+            "[bold yellow]Total Extracted Entries[/bold yellow]",
+            str(len(all_unique_names)),
+            f"[bold green]{total_public}[/bold green]",
+            f"[bold blue]{total_private}[/bold blue]",
+            crit_high_total_str,
+            vuln_total_str,
+            style="bold yellow"
+        )
+
+        # ── Executive KPI Cards ──────────────────────────────────────────
+        total_entries = stats.get("total", len(all_unique_names))
+        pub_pct = f"{(total_public / max(total_entries, 1)) * 100:.1f}%"
+        priv_pct = f"{(total_private / max(total_entries, 1)) * 100:.1f}%"
+
+        card1 = Panel(f"[bold cyan]{len(all_unique_names)}[/bold cyan]\n[dim]Total Unique[/dim]", title="[bold]Dependencies[/bold]", border_style="cyan")
+        card2 = Panel(f"[bold green]{total_public}[/bold green]\n[dim]{pub_pct} of total[/dim]", title="[bold]Public / Stdlib[/bold]", border_style="green")
+        card3 = Panel(f"[bold blue]{total_private}[/bold blue]\n[dim]{priv_pct} of total[/dim]", title="[bold]Private / Scoped[/bold]", border_style="blue")
         
+        hijack_style = "bold red" if total_crit_high > 0 else "dim green"
+        card4 = Panel(f"[{hijack_style}]{total_crit_high}[/{hijack_style}]\n[dim]Takeover Vectors[/dim]", title="[bold]Hijack Risks[/bold]", border_style="red" if total_crit_high > 0 else "dim")
+
+        vuln_style = "bold yellow" if total_vulns > 0 else "dim green"
+        card5 = Panel(f"[{vuln_style}]{total_vulns}[/{vuln_style}]\n[dim]OSV Correlated[/dim]", title="[bold]Known CVEs[/bold]", border_style="yellow" if total_vulns > 0 else "dim")
+
+        console.print("\n")
+        console.rule("[bold green]Executive Scan Summary[/bold green]", style="green")
+        console.print(Columns([card1, card2, card3, card4, card5], equal=True))
         console.print("\n")
         console.print(table)
-        console.print(f"\n[bold green][✓][/bold green] Results compiled and saved to: [underline]{stats['path']}[/underline]\n")
+
+        # ── Dedicated Dependency Confusion Takeover Alert Table ──────────
+        if hijack_risks:
+            console.print("\n")
+            alert_table = Table(
+                title="[bold red]🚨 CRITICAL ALERT: Dependency Confusion Takeover Vectors[/bold red]",
+                show_header=True,
+                header_style="bold white on red",
+                box=box.HEAVY_EDGE,
+                border_style="red"
+            )
+            alert_table.add_column("Package Name", style="bold red", width=30)
+            alert_table.add_column("Risk Level", style="bold yellow", width=24)
+            alert_table.add_column("Category", style="cyan", width=18)
+            alert_table.add_column("Discovered In", style="white", width=42)
+
+            seen_risks = set()
+            for item in hijack_risks:
+                pkg = item.get("dependency", "")
+                if pkg in seen_risks:
+                    continue
+                seen_risks.add(pkg)
+                risk = item.get("confusionRisk", "")
+                risk_label = "[bold red]CRITICAL: Unclaimed Public[/bold red]" if risk == "UNCLAIMED_PUBLIC" else "[bold magenta]HIGH: Unclaimed Org Scope[/bold magenta]"
+                alert_table.add_row(pkg, risk_label, item.get("type", "unknown"), item.get("filename", "")[:40])
+
+            console.print(alert_table)
+            console.print(
+                "[bold red][!] ACTION REQUIRED:[/bold red] The packages above do not exist on the public registry. "
+                "Attackers can register these public package names to execute arbitrary code upon installation!\n"
+            )
+
+        # ── Dedicated OSV.dev Correlated Vulnerabilities Table ───────────
+        if vuln_items:
+            console.print("\n")
+            vuln_table = Table(
+                title="[bold yellow]🛡️ Known Public Vulnerabilities (OSV.dev Correlation)[/bold yellow]",
+                show_header=True,
+                header_style="bold black on yellow",
+                box=box.ROUNDED,
+                border_style="yellow"
+            )
+            vuln_table.add_column("Package", style="bold cyan", width=25)
+            vuln_table.add_column("Version", style="white", width=12)
+            vuln_table.add_column("Advisory ID", style="bold yellow", width=20)
+            vuln_table.add_column("Summary", style="white", width=55)
+
+            seen_vulns = set()
+            for item, v in vuln_items:
+                vuln_key = (item.get("dependency"), v.get("id"))
+                if vuln_key in seen_vulns:
+                    continue
+                seen_vulns.add(vuln_key)
+                vuln_table.add_row(
+                    item.get("dependency", ""),
+                    item.get("version", "") or "unspecified",
+                    v.get("id", ""),
+                    v.get("summary", "")[:53]
+                )
+
+            console.print(vuln_table)
+
+        # ── Executive Completion Banner ──────────────────────────────────
+        completion_text = (
+            f"[bold green]✓ Deliverables Generated Successfully[/bold green]\n"
+            f"[white]• Structured JSON Report :[/white] [underline cyan]{stats['path']}[/underline cyan]\n"
+            f"[white]• Raw JSONL Stream       :[/white] [underline cyan]{os.path.join(os.path.dirname(stats['path']), 'scan_result.jsonl')}[/underline cyan]\n"
+            f"[white]• Recon Assets & Paths   :[/white] [underline cyan]{os.path.dirname(stats['path'])}/[/underline cyan]"
+        )
+        console.print(Panel(completion_text, title="[bold green]Scan Completed[/bold green]", border_style="green", expand=False))
+        console.print("\n")
+
     except Exception as e:
         console.print(f"[bold red][x][/bold red] Error displaying report summary: {e}")
 
@@ -84,7 +230,6 @@ def main():
     base_output_dir = os.path.join(project_root, "output")
 
     if scan_name:
-        # Sanitize scan_name: strip path separators and relative path components
         scan_name = os.path.basename(scan_name.replace("\\", "/").rstrip("/"))
         if not scan_name or scan_name in (".", ".."):
             console.print("[bold red][x][/bold red] Invalid folder name.")
@@ -97,26 +242,25 @@ def main():
         os.makedirs(output_dir, exist_ok=True)
     except OSError as e:
         console.print(f"[bold red][x] Error: Cannot create output directory '{output_dir}': {e}[/bold red]")
-        console.print("[yellow][!] Hint: If you are running inside Docker, make sure you created the 'output' folder on the host first by running: [bold]mkdir -p output[/bold] on your host machine.[/yellow]\n")
+        console.print("[yellow][!] Hint: If running inside Docker, ensure output folder exists on host: [bold]mkdir -p output[/bold][/yellow]\n")
         return
     result_file = os.path.join(output_dir, "scan_result.jsonl")
 
-    # Mode Selection Panel
-    mode_table = Table(show_header=True, header_style="bold green", box=None)
+    # Mode Selection Panel with rich rounded borders
+    mode_table = Table(show_header=True, header_style="bold green", box=box.ROUNDED, border_style="dim green")
     mode_table.add_column("Option", style="bold yellow", justify="center", width=8)
-    mode_table.add_column("Mode Name", style="bold white", width=20)
-    mode_table.add_column("Description", style="dim white")
+    mode_table.add_column("Workflow Mode", style="bold white", width=22)
+    mode_table.add_column("Operational Description", style="dim white")
     
-    mode_table.add_row("1", "Domain Scan", "Enum subdomains -> test alive -> crawl -> parse AST")
-    mode_table.add_row("2", "Alive Subdomains", "Crawl alive subdomains file -> parse AST")
-    mode_table.add_row("3", "Direct Paths", "Skip recon: directly parse URLs listed in a text file")
-    mode_table.add_row("4", "Domain List", "Sequential full scans for a list of target domains")
+    mode_table.add_row("1", "🌐 Full Domain Scan", "Subfinder enum ──> Alive check (SPA calibrated) ──> Katana crawl ──> AST parsing")
+    mode_table.add_row("2", "⚡ Alive Subdomains", "Skip recon: crawl provided alive subdomains file ──> AST parsing")
+    mode_table.add_row("3", "🎯 Direct Paths", "Skip recon & crawl: directly parse URLs listed in a text file")
+    mode_table.add_row("4", "📁 Domain Batch List", "Sequential full pipeline scans for a list of target root domains")
 
-    console.print(Panel(mode_table, title="[bold green]Operational Mode Selection[/bold green]", expand=False))
+    console.print(Panel(mode_table, title="[bold green]Operational Workflow Selection[/bold green]", border_style="green", expand=False))
     
     n = Prompt.ask("[bold green]▸[/bold green] Enter operational mode choice", choices=["1", "2", "3", "4"], default="1")
 
-    # Prompt for enabled AST/manifest services to support selective scanning
     enabled_input = Prompt.ask(
         "[bold green]▸[/bold green] Enter enabled parsers comma-separated (js,php,python,java,wp) [cyan][Enter for all][/cyan]", 
         default=""
@@ -126,9 +270,23 @@ def main():
 
     ts = get_timestring()
 
+    def _on_network_down():
+        console.print(
+            "\n[bold yellow on black] ⚡ NETWORK SUSPENDED [/bold yellow on black]"
+            " [yellow]Internet disconnected — scan safely paused. Waiting for connection...[/yellow]"
+        )
+
+    def _on_network_up():
+        console.print(
+            "\n[bold green on black] ✓ NETWORK RESTORED [/bold green on black]"
+            " [green]Connection re-established — resuming pipeline execution.[/green]\n"
+        )
+
+    net_guard.start(on_down=_on_network_down, on_up=_on_network_up)
+
     def on_phase(msg):
-        # Print phase transitions clearly in a colored border block
-        console.print(f"\n[bold green]───[/bold green] [bold white]{msg}[/bold white] " + "─" * (60 - len(msg)))
+        console.print("\n")
+        console.rule(f"[bold green]▶[/bold green] [bold white]{msg}[/bold white]", style="green")
 
     def make_callbacks():
         _progress = Progress(
@@ -145,7 +303,7 @@ def main():
             if counts["pkg"] > 0:  _rich_tasks["pkg"]  = _progress.add_task("[green]Parsing package.json...",      total=counts["pkg"])
             if counts["map"] > 0:  _rich_tasks["map"]  = _progress.add_task("[magenta]Parsing JS Maps...",         total=counts["map"])
             if counts["js"] > 0:   _rich_tasks["js"]   = _progress.add_task("[cyan]Parsing JS Bundles...",         total=counts["js"])
-            if counts["src"] > 0:  _rich_tasks["src"]  = _progress.add_task("[white]Parsing Source Files...",      total=counts["src"])
+            if counts["src"] > 0:  _rich_tasks["src"]  = _progress.add_task("[white]Parsing Source Scripts...",    total=counts["src"])
             if counts["php"] > 0:  _rich_tasks["php"]  = _progress.add_task("[blue]Parsing PHP (AST & composer)...",   total=counts["php"])
             if counts["python"] > 0: _rich_tasks["python"] = _progress.add_task("[yellow]Parsing Python (AST & reqs)...", total=counts["python"])
             if counts["java"] > 0: _rich_tasks["java"] = _progress.add_task("[orange3]Parsing Java (AST & maven)...",  total=counts["java"])
@@ -165,12 +323,28 @@ def main():
         def on_interrupt():
             _progress.console.print(f"\n[bold yellow][!][/bold yellow] [yellow]Ctrl+C detected! Skipping Phase...[/yellow]")
 
+        _enrichment_task = None
+
+        def on_enrichment_progress(done, total):
+            nonlocal _enrichment_task
+            if total == 0:
+                return
+            if _enrichment_task is None:
+                if not _progress.live.is_started:
+                    _progress.start()
+                _enrichment_task = _progress.add_task(
+                    "[bright_magenta]Verifying packages against registries...", total=total
+                )
+            else:
+                _progress.update(_enrichment_task, completed=done)
+
         callbacks = {
             "on_phase": on_phase,
             "on_parsing_start": on_parsing_start,
             "on_parsing_progress": on_parsing_progress,
             "on_parsing_error": on_parsing_error,
             "on_interrupt": on_interrupt,
+            "on_enrichment_progress": on_enrichment_progress,
         }
         return callbacks, _progress
 
@@ -223,6 +397,7 @@ def main():
     finally:
         if active_progress is not None:
             active_progress.stop()
+        net_guard.stop()
 
 if __name__ == "__main__":
     main()

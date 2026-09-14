@@ -16,7 +16,7 @@ import pytest
 
 import src.backend.services.wordpress_parser.service as wp_srv
 from src.backend.services.wordpress_parser.service import WordpressParserService
-from tests.conftest import read_results, dep_names, dep_map
+from tests.conftest import read_results, dep_names, dep_map, require_php
 
 
 @pytest.fixture(autouse=True)
@@ -34,6 +34,7 @@ def _run(svc, mocker, url, content, result_file, lock):
 
 # ─── version.php (WP core) ───────────────────────────────────────────────────
 
+@require_php
 class TestWpVersionPhp:
 
     def test_standard_version(self, fresh_service, mocker, result_file, lock):
@@ -127,6 +128,27 @@ class TestPluginReadme:
         rows = read_results(result_file)
         assert rows[0]["dependency"] == "woocommerce"
         assert rows[0]["version"] == "3.0"
+
+    def test_stable_tag_svn_trunk_sanitized(self, fresh_service, mocker, result_file, lock):
+        """SVN pointers like 'trunk' or 'master' in Stable tag must be sanitized to empty string."""
+        txt = "=== Jetpack ===\nStable tag: trunk\n"
+        _run(fresh_service, mocker,
+             "https://example.com/wp-content/plugins/jetpack/readme.txt",
+             txt, result_file, lock)
+        rows = read_results(result_file)
+        assert len(rows) == 1
+        assert rows[0]["dependency"] == "jetpack"
+        assert rows[0]["version"] == ""
+
+    def test_stable_tag_junk_sanitized(self, fresh_service, mocker, result_file, lock):
+        """Unversioned placeholders like 'latest', 'HEAD', or '@version@' must be sanitized."""
+        txt = "=== Cool Plugin ===\nStable tag: latest\n"
+        _run(fresh_service, mocker,
+             "https://example.com/wp-content/plugins/cool-plugin/readme.txt",
+             txt, result_file, lock)
+        rows = read_results(result_file)
+        assert len(rows) == 1
+        assert rows[0]["version"] == ""
 
     def test_empty_readme_no_entry_when_fetch_returns_empty(self, fresh_service, mocker, result_file, lock):
         """When the fetch returns an empty string, the service still writes a row

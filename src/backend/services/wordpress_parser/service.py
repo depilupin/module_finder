@@ -2,8 +2,9 @@ import os
 import json
 import re
 import base64
-import select
 import time
+import queue
+import threading
 import subprocess
 from src.backend.services.base import BaseService
 from src.backend.core.registry import ServiceRegistry
@@ -13,10 +14,15 @@ from utils.logger import get_logger
 
 log = get_logger()
 
+NON_NUMERIC_VERSIONS = {"trunk", "latest", "master", "main", "dev", "head", "unknown", "none", "null", "undefined"}
+
 class WordpressParserService(BaseService):
     def initialize(self, config: dict):
         self.config = config
-        pool_size = config.get("extractor", {}).get("php_pool_size", 5)
+        # BUG-20 FIX: Use a dedicated 'wp_pool_size' key so WordPress and PHP
+        # daemon pools can be sized independently in config.
+        pool_size = config.get("extractor", {}).get("wp_pool_size",
+                    config.get("extractor", {}).get("php_pool_size", 5))
         daemon_script = os.path.join(os.path.dirname(__file__), "..", "php_parser", "daemon.php")
         
         try:
@@ -46,6 +52,10 @@ class WordpressParserService(BaseService):
         if not data: return
         
         proc = self.pool.acquire()
+        # BUG-01/03 FIX: released flag ensures exactly one pool return on all paths.
+        # Previously the function always called self.pool.release(proc) unconditionally,
+        # which would put a dead process back in the pool if the daemon crashed.
+        released = False
         try:
             chunk_size = 1024 * 32
             b64 = base64.b64encode(data.encode('utf-8')).decode('utf-8')
@@ -55,19 +65,49 @@ class WordpressParserService(BaseService):
             proc.stdin.write(f"EXECUTE|{url}\n")
             proc.stdin.flush()
 
-            timeout = time.time() + 10
+            q = queue.Queue()
+            def _reader():
+                try:
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            q.put(None)
+                            break
+                        q.put(line)
+                        if line.strip() == "IPC_DONE":
+                            break
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_reader, daemon=True)
+            t.start()
+
             buffer = []
-            
-            while time.time() < timeout:
-                line = proc.stdout.readline()
-                if not line: break
+            timed_out = False
+            deadline = time.time() + 10
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                
+                try:
+                    line = q.get(timeout=remaining)
+                except queue.Empty:
+                    timed_out = True
+                    break
+                    
+                if line is None:
+                    break
                 line = line.strip()
                 if line == "IPC_DONE":
                     break
                 if line.startswith("{"):
                     buffer.append(line + "\n")
-            else:
-                proc = self.pool.recreate(proc)
+
+            if timed_out:
+                released = True
+                self.pool.recreate(proc)
                 return
 
             if buffer and file_lock:
@@ -75,10 +115,27 @@ class WordpressParserService(BaseService):
                     with open(result_file, "a") as f:
                         f.writelines(buffer)
                         
-            self.pool.release(proc)
+            if proc.poll() is not None:
+                released = True
+                self.pool.recreate(proc)
+            else:
+                released = True
+                self.pool.release(proc)
         except Exception as e:
             log.error(f"WP AST error on {url}: {e}")
-            proc = self.pool.recreate(proc)
+        finally:
+            if not released:
+                self.pool.recreate(proc)
+
+    def _sanitize_version(self, v: str) -> str:
+        if not v:
+            return ""
+        v = v.strip().lstrip("vV")
+        if v.lower() in NON_NUMERIC_VERSIONS:
+            return ""
+        if not re.search(r'\d', v):
+            return ""
+        return v
 
     def _parse_plugin_readme(self, url, result_file, file_lock):
         data = in_memory_fetch(url, as_json=False, silent=True)
@@ -87,7 +144,8 @@ class WordpressParserService(BaseService):
         match = re.search(r'/plugins/([^/]+)/', url)
         slug = match.group(1) if match else "unknown-plugin"
         ver_match = re.search(r'Stable tag:\s*([^\s]+)', data, re.IGNORECASE)
-        ver = ver_match.group(1) if ver_match else ""
+        raw_ver = ver_match.group(1) if ver_match else ""
+        ver = self._sanitize_version(raw_ver)
         
         line = json.dumps({"type": "wp_plugin", "filename": url, "dependency": slug, "version": ver}) + "\n"
         if file_lock:
@@ -102,7 +160,8 @@ class WordpressParserService(BaseService):
         match = re.search(r'/themes/([^/]+)/', url)
         slug = match.group(1) if match else "unknown-theme"
         ver_match = re.search(r'Version:\s*([^\s]+)', data, re.IGNORECASE)
-        ver = ver_match.group(1) if ver_match else ""
+        raw_ver = ver_match.group(1) if ver_match else ""
+        ver = self._sanitize_version(raw_ver)
         
         line = json.dumps({"type": "wp_theme", "filename": url, "dependency": slug, "version": ver}) + "\n"
         if file_lock:

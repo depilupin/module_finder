@@ -16,7 +16,7 @@ import pytest
 
 import src.backend.services.java_parser.service as java_srv
 from src.backend.services.java_parser.service import JavaParserService
-from tests.conftest import read_results, dep_names, dep_map
+from tests.conftest import read_results, dep_names, dep_map, require_java
 
 
 @pytest.fixture(autouse=True)
@@ -155,6 +155,7 @@ class TestBuildGradle:
 
 # ─── Java AST (.java files) ──────────────────────────────────────────────────
 
+@require_java
 class TestJavaAst:
 
     def test_simple_imports(self, fresh_service, mocker, result_file, lock):

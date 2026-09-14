@@ -1,0 +1,30 @@
+# Git
+.git
+.gitignore
+
+# Python virtual environment & caches
+.venv
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.coverage
+htmlcov
+
+# Host output and runtime cache
+output/
+.cache/
+
+# Local service caches & build artifacts
+node_modules/
+src/backend/services/js_parser/node_modules/
+src/backend/services/php_parser/vendor/
+src/backend/services/java_parser/libs/
+src/backend/services/java_parser/*.class
+
+# IDE and OS files
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store

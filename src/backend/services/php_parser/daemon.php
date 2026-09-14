@@ -28,7 +28,9 @@ class DependencyVisitor extends NodeVisitorAbstract {
         if ($node instanceof Node\Expr\Include_) {
             if ($node->expr instanceof Node\Scalar\String_) {
                 $dep = $node->expr->value;
-                $this->addDependency('php_package', $dep);
+                $isLocal = (substr($dep, -4) === '.php') || (strpos($dep, './') === 0) || (strpos($dep, '/') === 0);
+                $type = $isLocal ? 'php_local_file' : 'php_package';
+                $this->addDependency($type, $dep);
             }
         }
         // Look for $wp_version = 'X';
@@ -69,7 +71,6 @@ while (($line = fgets(STDIN)) !== false) {
             $parts = explode("|", $line, 2);
             $url = isset($parts[1]) ? $parts[1] : "unknown";
             $sourceCode = base64_decode($buffer);
-            file_put_contents('php://stderr', "Decoded length: " . strlen($sourceCode) . "\n");
             
             try {
                 $stmts = $parser->parse($sourceCode);

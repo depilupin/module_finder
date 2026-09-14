@@ -40,6 +40,7 @@ def generate_report(output_dir, result_file):
         "package_lock": "package_lock_files", 
         "source": "source_files",
         "php_package": "php_packages",
+        "php_local_file": "php_packages",
         "python_package": "python_packages",
         "java_package": "java_packages",
         "wp_core": "wp_core",
@@ -48,13 +49,19 @@ def generate_report(output_dir, result_file):
     }
     
     for entry in entries:
-        key = type_map.get(entry.get("type"), "js_files")
-        if key in grouped:
-            grouped[key].append({
-                "filename": entry.get("filename", ""),
-                "dependency": entry.get("dependency", ""),
-                "version": entry.get("version", "")
-            })
+        entry_type = entry.get("type")
+        key = type_map.get(entry_type)
+        if key is None:
+            log.warning(f"Skipped result entry with unknown type '{entry_type}' — check parser output.")
+            continue
+        grouped[key].append({
+            "filename": entry.get("filename", ""),
+            "dependency": entry.get("dependency", ""),
+            "version": entry.get("version", ""),
+            "isPublic": entry.get("isPublic", True),
+            "confusionRisk": entry.get("confusionRisk", "PUBLIC" if entry.get("isPublic", True) else "UNCLAIMED_PUBLIC"),
+            "vulnerabilities": entry.get("vulnerabilities", [])
+        })
 
     json_path = os.path.join(output_dir, "scan_result.json")
     tmp_json = json_path + ".tmp"

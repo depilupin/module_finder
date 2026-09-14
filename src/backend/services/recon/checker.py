@@ -1,4 +1,8 @@
+import os
+import uuid
+import tempfile
 import subprocess
+from urllib.parse import urlparse
 from utils.logger import get_logger
 
 log = get_logger()
@@ -38,10 +42,47 @@ def find_root_files(alive_file, paths_file, config):
 
     chk_t = config.get("checker", {}).get("threads", 50)
     chk_timeout = config.get("checker", {}).get("timeout", 10)
+    probe_spa = config.get("checker", {}).get("probe_spa", True)
+
+    target_alive_file = alive_file
+    temp_filtered_file = None
+
+    if probe_spa and total_subdomains > 0:
+        # Pre-flight SPA Calibration Probe: send a probe to a guaranteed non-existent path
+        probe_token = f"/__mf_spa_probe_{uuid.uuid4().hex[:8]}__.json"
+        try:
+            spa_proc = subprocess.Popen(
+                ["httpx-toolkit", "-l", alive_file, "-path", probe_token,
+                 "-mc", "200", "-silent", "-t", str(chk_t), "-timeout", str(chk_timeout), "-fr"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+            )
+            spa_catchalls = set()
+            for line in spa_proc.stdout:
+                line = line.strip()
+                if line:
+                    parsed = urlparse(line)
+                    if parsed.netloc:
+                        spa_catchalls.add(parsed.netloc)
+            spa_proc.wait(timeout=10)
+
+            if spa_catchalls:
+                log.info(f"Excluding {len(spa_catchalls)} SPA catch-all subdomains from manifest scan")
+                temp_filtered_file = tempfile.NamedTemporaryFile(mode="w", delete=False, suffix="_alive.txt")
+                with open(alive_file, "r") as f:
+                    for line in f:
+                        sub = line.strip()
+                        if not sub: continue
+                        host = urlparse(sub).netloc if "://" in sub else sub
+                        if host not in spa_catchalls:
+                            temp_filtered_file.write(sub + "\n")
+                temp_filtered_file.close()
+                target_alive_file = temp_filtered_file.name
+        except Exception as e:
+            log.debug(f"SPA probe failed or skipped: {e}")
 
     # Use list-form Popen (no shell=True) to prevent shell injection via file paths
     process = subprocess.Popen(
-        ["httpx-toolkit", "-l", alive_file, "-path", paths,
+        ["httpx-toolkit", "-l", target_alive_file, "-path", paths,
          "-mc", "200", "-silent", "-t", str(chk_t), "-timeout", str(chk_timeout), "-fr"],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
     )
@@ -69,6 +110,13 @@ def find_root_files(alive_file, paths_file, config):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+    finally:
+        if temp_filtered_file and os.path.exists(temp_filtered_file.name):
+            try:
+                os.unlink(temp_filtered_file.name)
+            except Exception:
+                pass
 
     if not aborted:
         log.info(f"Checking Root Files... (Found: {found}) - Done!")
+

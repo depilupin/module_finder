@@ -36,17 +36,17 @@ class TestBucketing:
 
     def test_all_known_types_bucketed(self, tmp_path):
         entries = [
-            {"type": "js",           "filename": "a.js",  "dependency": "react",   "version": "18"},
-            {"type": "map",          "filename": "b.map",  "dependency": "lodash",  "version": ""},
-            {"type": "package_json", "filename": "pkg.json","dependency":"express", "version": "4"},
-            {"type": "package_lock", "filename": "lock",   "dependency": "mime",    "version": "1"},
-            {"type": "source",       "filename": "src.js", "dependency": "d3",      "version": ""},
-            {"type": "php_package",  "filename": "comp",   "dependency": "laravel", "version": "10"},
-            {"type": "python_package","filename":"req.txt","dependency":"requests", "version": "2"},
-            {"type": "java_package", "filename": "pom",    "dependency": "spring",  "version": "6"},
-            {"type": "wp_core",      "filename": "ver.php","dependency":"wordpress","version":"6.3"},
-            {"type": "wp_plugin",    "filename": "rdm.txt","dependency":"akismet",  "version": "5"},
-            {"type": "wp_theme",     "filename": "sty.css","dependency":"astra",    "version": "4"},
+            {"type": "js",           "filename": "a.js",  "dependency": "react",   "version": "18", "isPublic": True},
+            {"type": "map",          "filename": "b.map",  "dependency": "lodash",  "version": "", "isPublic": True},
+            {"type": "package_json", "filename": "pkg.json","dependency":"express", "version": "4", "isPublic": True},
+            {"type": "package_lock", "filename": "lock",   "dependency": "mime",    "version": "1", "isPublic": True},
+            {"type": "source",       "filename": "src.js", "dependency": "d3",      "version": "", "isPublic": True},
+            {"type": "php_package",  "filename": "comp",   "dependency": "laravel", "version": "10", "isPublic": True},
+            {"type": "python_package","filename":"req.txt","dependency":"requests", "version": "2", "isPublic": True},
+            {"type": "java_package", "filename": "pom",    "dependency": "spring",  "version": "6", "isPublic": True},
+            {"type": "wp_core",      "filename": "ver.php","dependency":"wordpress","version":"6.3", "isPublic": True},
+            {"type": "wp_plugin",    "filename": "rdm.txt","dependency":"akismet",  "version": "5", "isPublic": True},
+            {"type": "wp_theme",     "filename": "sty.css","dependency":"astra",    "version": "4", "isPublic": True},
         ]
         rf = tmp_path / "results.jsonl"
         _write_results(rf, entries)
@@ -67,12 +67,12 @@ class TestBucketing:
         assert data["wp_plugins"][0]["dependency"] == "akismet"
         assert data["wp_themes"][0]["dependency"] == "astra"
 
-    def test_unknown_type_goes_to_js_files(self, tmp_path):
+    def test_unknown_type_is_skipped(self, tmp_path):
         rf = tmp_path / "results.jsonl"
         _write_results(rf, [{"type": "mystery_type", "filename": "x", "dependency": "pkg", "version": ""}])
         generate_report(str(tmp_path), str(rf))
         data = _read_report(tmp_path)
-        assert data["js_files"][0]["dependency"] == "pkg"
+        assert len(data["js_files"]) == 0
 
     def test_all_buckets_present_when_empty(self, tmp_path):
         rf = tmp_path / "results.jsonl"
@@ -172,3 +172,43 @@ class TestIdempotency:
         # Old react entry must be gone
         assert data["js_files"] == []
         assert data["php_packages"][0]["dependency"] == "laravel"
+
+
+# ─── isPublic field ──────────────────────────────────────────────────────
+
+class TestIsPublicField:
+
+    def test_isPublic_true_and_false_pass_through(self, tmp_path):
+        entries = [
+            {"type": "js", "filename": "a.js", "dependency": "react", "version": "18", "isPublic": True},
+            {"type": "python_package", "filename": "b.py", "dependency": "os", "version": "", "isPublic": False},
+        ]
+        rf = tmp_path / "results.jsonl"
+        _write_results(rf, entries)
+        generate_report(str(tmp_path), str(rf))
+        data = _read_report(tmp_path)
+        assert data["js_files"][0]["isPublic"] is True
+        assert data["python_packages"][0]["isPublic"] is False
+
+    def test_isPublic_defaults_to_true_when_missing(self, tmp_path):
+        """Backwards compatibility: old JSONL entries without isPublic default to True."""
+        rf = tmp_path / "results.jsonl"
+        rf.write_text('{"type":"js","filename":"a","dependency":"react","version":"18"}\n')
+        generate_report(str(tmp_path), str(rf))
+        data = _read_report(tmp_path)
+        assert data["js_files"][0]["isPublic"] is True
+
+    def test_isPublic_preserved_across_all_types(self, tmp_path):
+        entries = [
+            {"type": "js", "filename": "f", "dependency": "d", "version": "v", "isPublic": False},
+            {"type": "php_package", "filename": "f", "dependency": "d", "version": "v", "isPublic": False},
+            {"type": "wp_plugin", "filename": "f", "dependency": "d", "version": "v", "isPublic": True},
+        ]
+        rf = tmp_path / "results.jsonl"
+        _write_results(rf, entries)
+        generate_report(str(tmp_path), str(rf))
+        data = _read_report(tmp_path)
+        assert data["js_files"][0]["isPublic"] is False
+        assert data["php_packages"][0]["isPublic"] is False
+        assert data["wp_plugins"][0]["isPublic"] is True
+

@@ -72,15 +72,17 @@ class IPCPool:
         return new_p
 
     def shutdown(self):
-        """Drain the pool queue and terminate only idle processes."""
-        idle = []
-        while True:
+        """Drain the pool queue and forcefully terminate all processes (active and idle)."""
+        # Empty the queue so no other thread can acquire one while shutting down
+        while not self.pool.empty():
             try:
-                idle.append(self.pool.get_nowait())
+                self.pool.get_nowait()
             except queue.Empty:
                 break
 
-        for p in idle:
+        # BUG-22 FIX: Terminate ALL processes we spawned, not just idle ones.
+        # This prevents active daemons from leaking as zombies when Ctrl+C is pressed.
+        for p in self.procs:
             try:
                 p.stdin.close()
                 p.terminate()

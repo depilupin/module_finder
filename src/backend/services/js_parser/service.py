@@ -1,11 +1,9 @@
 import os
 import time
-import select
 import base64
-import requests
 import json
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+import queue
+import threading
 from src.backend.services.base import BaseService
 from src.backend.core.registry import ServiceRegistry
 from src.backend.services.js_parser.pool import NodePool
@@ -15,6 +13,7 @@ from src.backend.services.js_parser.parsers.json_map_parser import (
     extract_dependencies_from_package_lock_json,
     extract_dependencies_from_js_map
 )
+from utils.fetcher import in_memory_fetch   # BUG-06/07 FIX: use shared session & net_guard hook
 from utils.color import error
 from utils.logger import get_logger
 
@@ -27,12 +26,9 @@ class JSParserService(BaseService):
     def initialize(self, config: dict):
         self.config = config
 
-        self.session = requests.Session()
-        retry = Retry(connect=5, read=5, backoff_factor=1, status_forcelist=[500, 502, 503, 504])
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=100, pool_maxsize=100)
-        self.session.mount('http://', adapter)
-        self.session.mount('https://', adapter)
-        self.session.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
+        # BUG-07 FIX: removed the duplicate requests.Session that was created here.
+        # All HTTP work now goes through utils.fetcher.in_memory_fetch which uses
+        # the single shared session and the net_guard pause/resume hook.
 
         js_parser_dir = os.path.dirname(os.path.abspath(__file__))
         node_modules_dir = os.path.join(js_parser_dir, "node_modules")
@@ -61,11 +57,11 @@ class JSParserService(BaseService):
 
         try:
             if file_type == "lock":
-                extract_dependencies_from_package_lock_json(url, result_file, None, file_lock)
+                extract_dependencies_from_package_lock_json(url, result_file, None, file_lock, self.network_timeout)
             elif file_type == "pkg":
-                extract_dependencies_from_package_json(url, result_file, None, file_lock)
+                extract_dependencies_from_package_json(url, result_file, None, file_lock, self.network_timeout)
             elif file_type == "map":
-                extract_dependencies_from_js_map(url, result_file, None, file_lock)
+                extract_dependencies_from_js_map(url, result_file, None, file_lock, self.network_timeout)
             elif file_type == "js":
                 self.js_parse_pipeline(result_file, url, file_lock, dynamic_tasks_queue)
             elif file_type == "src":
@@ -76,18 +72,16 @@ class JSParserService(BaseService):
         return {"success": True}
 
     def js_parse_pipeline(self, result_file, line, file_lock, dynamic_tasks_queue):
-        try:
-            resp = self.session.get(line, timeout=self.network_timeout, verify=False)
-            resp.raise_for_status()
-            b64_bytes = base64.b64encode(resp.content)
-        except Exception as e:
-            log.warning(f"Failed to fetch or encode {line}: {e}")
+        # BUG-06 FIX: Use in_memory_fetch (shared session + net_guard hook) instead
+        # of self.session.get() which bypassed both the shared pool and the guard.
+        content = in_memory_fetch(line, timeout=self.network_timeout, silent=True)
+        if content is None:
             return
-
+        b64_bytes = base64.b64encode(content.encode("utf-8"))
         self._run_node_pipeline(result_file, line, "js", b64_bytes, file_lock, dynamic_tasks_queue)
 
     def source_parse_pipeline(self, result_file, line, file_lock, dynamic_tasks_queue):
-        b64_str = script_stripper_b64(line, silent=True)
+        b64_str = script_stripper_b64(line, silent=True, timeout=self.network_timeout)
         if not b64_str:
             return
 
@@ -123,15 +117,38 @@ class JSParserService(BaseService):
                     self.node_pool.release(node_proc)
 
     def _read_node_proc(self, node_proc, result_file, file_lock, dynamic_tasks_queue):
-        """Read IPC output from a Node daemon until IPC_DONE or EOF.
-        
-        Uses a wall-clock deadline loop to ensure we don't block indefinitely.
-        """
+        """Read IPC output from a Node daemon until IPC_DONE or EOF."""
         buffer = []
         deadline = time.monotonic() + _NODE_TIMEOUT
-        while time.monotonic() < deadline:
-            resp_line = node_proc.stdout.readline()
-            if not resp_line:
+
+        q = queue.Queue()
+        def _reader():
+            try:
+                while True:
+                    line = node_proc.stdout.readline()
+                    if not line:
+                        q.put(None)
+                        break
+                    q.put(line)
+                    if line.strip() == "IPC_DONE":
+                        break
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Node daemon hung for >{_NODE_TIMEOUT:.0f}s (wall-clock).")
+            
+            try:
+                resp_line = q.get(timeout=remaining)
+            except queue.Empty:
+                raise TimeoutError(f"Node daemon hung for >{_NODE_TIMEOUT:.0f}s (wall-clock).")
+                
+            if resp_line is None:
                 break
             if resp_line.strip() == "IPC_DONE":
                 break
@@ -146,8 +163,6 @@ class JSParserService(BaseService):
                 buffer.append(resp_line)
             except Exception as e:
                 log.warning(f"Failed to process IPC payload: {e}")
-        else:
-            raise TimeoutError(f"Node daemon hung for > {_NODE_TIMEOUT:.0f}s (wall-clock).")
 
         if buffer:
             if file_lock: file_lock.acquire()

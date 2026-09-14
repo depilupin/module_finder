@@ -1,30 +1,30 @@
-# Setup & Execution Steps
+# Setup & Execution Guide — Module Finder v2.5
 
-Follow these steps to set up and run the Module Finder v2.5 system.
+This guide provides step-by-step instructions for installing, configuring, running, and testing Module Finder v2.5 in both **Local** and **Docker Containerized** environments.
 
 ---
 
 ## Method A: Local Setup & Running (No Docker)
 
 ### 1. Prerequisites
-Ensure you have the following installed on your system:
-* **Python** (version 3.13+)
-* **uv** (Python package manager)
-* **Node.js** (version 18+)
-* **PHP** (version 8.1+) & **Composer**
-* **Java JDK** (version 17+)
-* Recon tools in `$PATH`: **subfinder**, **httpx-toolkit**, **katana**
+Ensure you have the following installed on your host system:
+* **Python** $\ge$ 3.13
+* **uv** (Fast Python package manager)
+* **Node.js** $\ge$ 18
+* **PHP** $\ge$ 8.1 & **Composer**
+* **Java JDK** $\ge$ 17 (`javac` and `java`)
+* Recon tools in system `$PATH`: **subfinder**, **httpx-toolkit**, **katana**
 
 ### 2. Setup Dependencies
 Run these commands in the root of the project:
 ```bash
-# Install Python dependencies and set up venv
+# Install Python dependencies and create virtualenv
 uv sync
 
-# Install Node.js AST parser modules
+# Install Node.js AST parser dependencies (Meriyah)
 cd src/backend/services/js_parser && npm install && cd -
 
-# Install PHP AST parser dependencies
+# Install PHP AST parser dependencies (nikic/php-parser)
 cd src/backend/services/php_parser && composer install --no-dev --optimize-autoloader && cd -
 ```
 
@@ -38,56 +38,91 @@ uv run module-finder
 
 ## Method B: Containerized Setup & Running (With Docker)
 
+Recommended for instant deployment without installing PHP, Java JDK, Node.js, and Go recon tools on your host OS.
+
 ### 1. Prerequisites
-Ensure you have **Docker** and **sudo** access (if socket permissions are required).
+Ensure you have **Docker** installed and running.
 
 ### 2. Build the Container
+The container pre-installs all runtimes, compiles the Java AST daemon, caches npm/composer packages, and downloads Katana:
 ```bash
-# Build the Docker image (pre-compiles daemons and caches dependencies)
 docker build -t module-finder .
 ```
 
 ### 3. Run the CLI
+Always mount the `output` directory (to save scan results) and the `.cache` directory (to persist 7-day registry lookups):
 ```bash
-# First, ensure the output directory exists on the host so Docker maps it successfully
-mkdir -p output
+# Ensure directories exist on host before mounting
+mkdir -p output .cache
 
-# Mounts output folder on host to capture results
-docker run -it --rm -v $(pwd)/output:/app/output module-finder
+# Run interactively
+docker run -it --rm -v $(pwd)/output:/app/output -v $(pwd)/.cache:/app/.cache module-finder
 ```
 
-### 4. Feeding Local Files (like domains.txt) to the Container
-Because the container runs in an isolated filesystem, it cannot read files directly from the host. If you are using local files as inputs (Mode 4: Domains list, Mode 2: Alive subdomains file, or Mode 3: Target URLs file):
+### 4. Providing Local Input Files to the Container
+Because Docker runs in an isolated filesystem, if you use input files (Mode 2: Alive Subdomains, Mode 3: Target URLs, or Mode 4: Domain List):
 
-1. **Place the file** (e.g. `domains.txt`) inside your host's **`output/`** directory (so it is at `$(pwd)/output/domains.txt`).
-2. The file is instantly mapped inside the container at **`/app/output/domains.txt`**.
-3. In the CLI prompt, enter this container-relative path:
+1. **Copy your file** (e.g. `targets.txt`) into your host's `./output/` directory (so it is located at `$(pwd)/output/targets.txt`).
+2. The file is mapped inside the container at **`/app/output/targets.txt`**.
+3. In the CLI prompt, enter:
    ```text
-   /app/output/domains.txt
+   /app/output/targets.txt
    ```
 
 ---
 
-## Running the Test Suites
+## Operational Modes
 
-### 1. Run Offline & Service Unit Tests (Local)
+When you launch `module-finder`, select from 4 operational workflows:
+
+1. **Mode 1: Full Target (Domain)**
+   - Enter a root domain (e.g. `example.com`).
+   - Runs: Subdomain Enumeration (`subfinder`) $\rightarrow$ Alive Host Checking (`httpx-toolkit` with soft-404 SPA probe) $\rightarrow$ Crawling (`katana`) $\rightarrow$ Parallel AST Parsing $\rightarrow$ Phase 5 Registry Enrichment & OSV.dev Correlation.
+2. **Mode 2: Live Hosts (Alive Subdomains)**
+   - Provide a text file containing alive URLs/subdomains.
+   - Skips subdomain discovery and begins crawling and manifest checking immediately.
+3. **Mode 3: Direct Parse (Paths)**
+   - Provide a text file containing direct URLs (`.js`, `.php`, `.py`, `.java`, `package.json`, etc.).
+   - Skips all recon phases and proceeds straight to the parallel AST parsers and registry enrichment.
+4. **Mode 4: Domain List**
+   - Provide a text file containing multiple domains.
+   - The scanner loops through each domain, running isolated scans and generating separate subfolders in `output/<domain>/`.
+
+---
+
+## Output Architecture
+
+Each scan writes artifacts to `output/<target_domain>/`:
+- **`scan_result.json`**: Complete structured JSON export containing every extracted module, version, `confusionRisk` category (`PUBLIC`, `UNCLAIMED_PUBLIC`, `SCOPED_PRIVATE_UNCLAIMED_ORG`, `SCOPED_PRIVATE_CLAIMED_ORG`, `STDLIB_OR_LOCAL`), and `vulnerabilities` list.
+- **`results.jsonl`**: Raw streaming JSONL output generated by the AST daemons and updated atomically by Phase 5.
+- **`subdomains.txt`**, **`alive.txt`**, **`paths.txt`**: Raw recon endpoints and discovered manifest links.
+
+---
+
+## Running Test Suites
+
+### 1. Run Core & Service Unit Tests (Local)
 ```bash
-uv run pytest tests/ --ignore=tests/integration/test_live_internet.py --ignore=tests/integration/test_docker.py -v
+uv run pytest tests/core/ tests/services/ -v
 ```
 
-### 2. Run Brutal Chaos & Stress Tests (Local)
+### 2. Run Pipeline Integration Tests (Local)
+```bash
+uv run pytest tests/integration/test_pipeline_integration.py -v
+```
+
+### 3. Run Brutal Chaos, Fuzzing & Process Leak Tests (Local)
 ```bash
 uv run pytest tests/integration/test_brutal.py -v
 ```
 
-### 3. Run Docker Integration Tests (Local)
+### 4. Run Live Internet Tests (Optional)
 ```bash
-# Authenticate sudo first
-sudo -v
-uv run pytest tests/integration/test_docker.py -v
+uv run pytest tests/integration/test_live_internet.py -v
 ```
 
-### 4. Run Tests Inside Container
+### 5. Run Entire Test Suite Inside Docker
 ```bash
-docker run --rm module-finder pytest tests/ --ignore=tests/integration/test_live_internet.py --ignore=tests/integration/test_docker.py -v
+docker run --rm module-finder pytest tests/ --ignore=tests/integration/test_docker.py -v
 ```
+*(Runs all 211+ tests across all 4 runtimes inside the containerized environment).*

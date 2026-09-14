@@ -15,7 +15,7 @@ import pytest
 
 import src.backend.services.php_parser.service as php_srv
 from src.backend.services.php_parser.service import PHPParserService
-from tests.conftest import read_results, dep_names, dep_map
+from tests.conftest import read_results, dep_names, dep_map, require_php
 
 
 @pytest.fixture(autouse=True)
@@ -82,6 +82,7 @@ class TestComposerJson:
 
 # ─── PHP AST (.php files) ─────────────────────────────────────────────────────
 
+@require_php
 class TestPhpAst:
 
     def test_use_statement(self, fresh_service, mocker, result_file, lock):
@@ -143,6 +144,7 @@ class TestPhpAst:
 
 # ─── Concurrency ─────────────────────────────────────────────────────────────
 
+@require_php
 class TestPhpParserConcurrency:
 
     def test_concurrent_writes_no_data_loss(self, fresh_service, mocker, result_file, lock):

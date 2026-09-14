@@ -1,19 +1,14 @@
 import json
 from pathlib import Path
 from utils.color import highlight
-from src.backend.core.config import load_config
 from utils.logger import get_logger
 from utils.fetcher import in_memory_fetch
 
 log = get_logger()
 
 
-config = load_config()
-NETWORK_TIMEOUT = config.get("extractor", {}).get("network_timeout", 30)
-
-
-def extract_dependencies_from_package_json(package_json_url, output_file, tmp_dir, file_lock):
-    package_data = in_memory_fetch(package_json_url, timeout=NETWORK_TIMEOUT, silent=True, as_json=True)
+def extract_dependencies_from_package_json(package_json_url, output_file, tmp_dir, file_lock, timeout=30):
+    package_data = in_memory_fetch(package_json_url, timeout=timeout, silent=True, as_json=True)
     if not package_data:
         return
 
@@ -51,8 +46,8 @@ def extract_dependencies_from_package_json(package_json_url, output_file, tmp_di
     finally:
         if file_lock: file_lock.release()
 
-def extract_dependencies_from_package_lock_json(package_lock_url, output_file, tmp_dir, file_lock):
-    lock_data = in_memory_fetch(package_lock_url, timeout=NETWORK_TIMEOUT, silent=True, as_json=True)
+def extract_dependencies_from_package_lock_json(package_lock_url, output_file, tmp_dir, file_lock, timeout=30):
+    lock_data = in_memory_fetch(package_lock_url, timeout=timeout, silent=True, as_json=True)
     if not lock_data:
         return
 
@@ -84,8 +79,19 @@ def extract_dependencies_from_package_lock_json(package_lock_url, output_file, t
     finally:
         if file_lock: file_lock.release()
 
-def extract_dependencies_from_js_map(js_map_url, output_file, tmp_dir, file_lock):
-    js_map = in_memory_fetch(js_map_url, timeout=NETWORK_TIMEOUT, silent=True, as_json=True)
+TOP_SHORT_NPM_PACKAGES = {
+    "ws", "qs", "ms", "co", "ip", "is", "me", "du", "rm", "cp", "mv",
+    "got", "ora", "ejs", "del", "tar", "nan", "tap", "ava", "box", "pad",
+    "rim", "uid", "zip", "xml", "csv", "dns", "url", "net", "tls", "ncp",
+    "cpx", "cpy", "nyc", "sem", "env", "bus", "bar", "cli", "log", "arg",
+    "run", "cmd", "dom", "css", "svg", "png", "jpg", "bin", "raw", "hex",
+    "b64", "md5", "sha", "crc", "rsa", "jwt", "key", "ssh", "ssl", "tcp",
+    "udp", "ftp", "sql", "orm", "api", "app", "dev", "doc", "lib", "src",
+}
+
+
+def extract_dependencies_from_js_map(js_map_url, output_file, tmp_dir, file_lock, timeout=30):
+    js_map = in_memory_fetch(js_map_url, timeout=timeout, silent=True, as_json=True)
     if not js_map:
         return
 
@@ -98,14 +104,25 @@ def extract_dependencies_from_js_map(js_map_url, output_file, tmp_dir, file_lock
             for src in sources:
                 # extract node_modules dependencies
                 if "node_modules/" in src:
+                    # Skip bundler shims and internal virtual paths
+                    if src.startswith("webpack/") or "webpack-dev-server/" in src:
+                        continue
+
                     parts = src.split("node_modules/")[-1].split("/")
+                    # Skip virtual package managers / hidden dirs like .pnpm, .yarn, .cache
+                    if parts[0].startswith("."):
+                        continue
+
                     # handle scoped packages like @scope/package
                     if parts[0].startswith("@") and len(parts) > 1:
                         name = f"{parts[0]}/{parts[1]}"
                     else:
                         name = parts[0]
 
-                    if len(name) <= 3:
+                    if not name:
+                        continue
+
+                    if len(name) <= 3 and name.lower() not in TOP_SHORT_NPM_PACKAGES:
                         continue
 
                     if name in seen: continue

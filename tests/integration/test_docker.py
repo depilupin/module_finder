@@ -10,13 +10,22 @@ import tempfile
 import pytest
 
 def is_docker_available():
-    """Returns True if the docker CLI is available on the system."""
-    return shutil.which("docker") is not None
+    """Returns True if the docker CLI is available and can execute without interactive sudo password prompt."""
+    if shutil.which("docker") is None:
+        return False
+    try:
+        if subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0:
+            return True
+        if subprocess.run(["sudo", "-n", "docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0:
+            return True
+    except Exception:
+        pass
+    return False
 
-# Skip execution tests if Docker CLI is not installed
+# Skip execution tests if Docker CLI is not installed or requires password-authenticated sudo
 require_docker = pytest.mark.skipif(
     not is_docker_available(),
-    reason="Docker CLI is not installed on the system"
+    reason="Docker CLI is not available or requires interactive sudo password"
 )
 
 class TestDockerfile:

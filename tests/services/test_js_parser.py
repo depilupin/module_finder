@@ -22,7 +22,7 @@ from src.backend.services.js_parser.parsers.json_map_parser import (
     extract_dependencies_from_js_map,
 )
 import src.backend.services.js_parser.parsers.json_map_parser as json_map_mod
-from tests.conftest import read_results, dep_names, dep_map
+from tests.conftest import read_results, dep_names, dep_map, require_node
 
 # The correct patch target for functions in json_map_parser.py which do:
 #   from utils.fetcher import in_memory_fetch
@@ -194,12 +194,14 @@ class TestJsMap:
 
 # ─── JS AST (Meriyah) ─────────────────────────────────────────────────────────
 
+@require_node
 class TestJsAst:
 
     def _js_run(self, svc, mocker, code, out, lock):
         mock_resp = mocker.MagicMock()
         mock_resp.status_code = 200
         mock_resp.content = code.encode("utf-8")
+        mock_resp.text = code
         mocker.patch("requests.Session.get", return_value=mock_resp)
         svc.execute({"type": "js", "url": "http://x/bundle.js",
                      "result_file": out, "file_lock": lock, "dynamic_tasks_queue": None})
@@ -226,6 +228,83 @@ class TestJsAst:
         out = str(tmp_path / "out.jsonl")
         self._js_run(fresh_service, mocker, "const x = { unclosed:", out, lock)
         assert read_results(out) == []
+
+    def test_short_packages_allowlist_preserved(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        # 'ws' and 'got' are in the allowlist; 'ab' and 'zz' are not
+        code = "import ws from 'ws';\nimport got from 'got';\nimport ab from 'ab';\nimport zz from 'zz';"
+        self._js_run(fresh_service, mocker, code, out, lock)
+        names = dep_names(read_results(out))
+        assert "ws" in names
+        assert "got" in names
+        assert "ab" not in names
+        assert "zz" not in names
+
+    def test_generic_version_property_ignored(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        code = (
+            "api.version = '1.0.0';\n"
+            "config.version = '2.0.0';\n"
+            "schema.version = '3.0.0';\n"
+            "app.version = '4.0.0';\n"
+        )
+        self._js_run(fresh_service, mocker, code, out, lock)
+        names = dep_names(read_results(out))
+        assert "api" not in names
+        assert "config" not in names
+        assert "schema" not in names
+        assert "app" not in names
+
+    def test_valid_library_version_extracted(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        code = (
+            "React.version = '18.2.0';\n"
+            "const axios = require('axios');\n"
+            "axios.version = '1.6.0';\n"
+        )
+        self._js_run(fresh_service, mocker, code, out, lock)
+        results = read_results(out)
+        m = dep_map(results)
+        assert m.get("react") == "18.2.0"
+        assert m.get("axios") == "1.6.0"
+
+    def test_frontend_internal_paths_ignored(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        code = (
+            "import { api } from 'services/api';\n"
+            "import { User } from 'models/user';\n"
+            "import { useTheme } from 'hooks/useTheme';\n"
+            "import { Header } from 'components/Header';\n"
+            "import lodash from 'lodash';\n"
+        )
+        self._js_run(fresh_service, mocker, code, out, lock)
+        names = dep_names(read_results(out))
+        assert "lodash" in names
+        assert not any(n.startswith("services/") for n in names)
+        assert not any(n.startswith("models/") for n in names)
+        assert not any(n.startswith("hooks/") for n in names)
+        assert not any(n.startswith("components/") for n in names)
+
+    def test_template_and_amd_false_positives_filtered(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        code = (
+            "define(['exports', 'require', 'module', 'facets_item_cell_list.tpl', "
+            "'LiveOrder.Model', 'Cart.Detailed.View', 'Backbone.Plugin.{Your neeeded plugin}', "
+            "'vault/adapters/application', 'core/components/alert-inline', 'lodash'], function() {});\n"
+        )
+        self._js_run(fresh_service, mocker, code, out, lock)
+        names = dep_names(read_results(out))
+        assert "lodash" in names
+        assert "facets_item_cell_list.tpl" not in names
+        assert "exports" not in names
+        assert "require" not in names
+        assert "module" not in names
+        assert "LiveOrder.Model" not in names
+        assert "Cart.Detailed.View" not in names
+        assert "vault/adapters/application" not in names
+        assert "core/components/alert-inline" not in names
+        assert not any("{" in n for n in names)
+
 
 
 # ─── Concurrency ─────────────────────────────────────────────────────────────

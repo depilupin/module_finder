@@ -82,6 +82,34 @@ class TestRequirementsTxt:
                                "result_file": str(result_file), "file_lock": lock})
         assert read_results(result_file) == []
 
+    def test_html_page_discarded(self, fresh_service, mocker, result_file, lock):
+        """When an SPA or server returns 200 with an HTML document, requirements.txt parser must discard it."""
+        html = (
+            "<!DOCTYPE html>\n"
+            "<html>\n"
+            "<head><link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2\"></head>\n"
+            "<body><!-- comment --> <div class=\"main\">content</div></body>\n"
+            "</html>"
+        )
+        _run(fresh_service, mocker, "http://x/requirements.txt", html, result_file, lock)
+        assert read_results(result_file) == []
+
+    def test_html_attributes_rejected(self, fresh_service, mocker, result_file, lock):
+        """Even if HTML is not marked with <!DOCTYPE, attributes like href= or rel= must be rejected."""
+        content = (
+            'href="https://fonts.googleapis.com"\n'
+            'rel="stylesheet"\n'
+            'd="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25H12"/>\n'
+            '<!-- comment -->\n'
+            'badge-key="Serverless"\n'
+            'requests==2.31.0\n'
+        )
+        _run(fresh_service, mocker, "http://x/requirements.txt", content, result_file, lock)
+        rows = read_results(result_file)
+        assert len(rows) == 1
+        assert rows[0]["dependency"] == "requests"
+        assert rows[0]["version"] == "==2.31.0"
+
 
 # ─── Python AST (.py files) ──────────────────────────────────────────────────
 
@@ -162,6 +190,19 @@ class TestPythonAst:
         _run(fresh_service, mocker, "http://x/app.py", code, result_file, lock)
         names = dep_names(read_results(result_file))
         assert "os" in names
+
+    def test_namespace_package_resolution(self, fresh_service, mocker, result_file, lock):
+        code = (
+            "from google.cloud import storage\n"
+            "import azure.identity\n"
+            "from amazon.ion import simpleion\n"
+        )
+        _run(fresh_service, mocker, "http://x/app.py", code, result_file, lock)
+        names = dep_names(read_results(result_file))
+        assert "google-cloud" in names
+        assert "azure-identity" in names
+        assert "amazon-ion" in names
+
 
 
 # ─── Concurrency ─────────────────────────────────────────────────────────────

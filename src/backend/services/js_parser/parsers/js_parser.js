@@ -205,7 +205,6 @@ function parseJS(base64Source, sourceUrl, depType) {
   }
 
   // Extract license comments globally and search for JS Maps
-  // Extract license comments globally and search for JS Maps
   const licenseDeps = [];
   const commentRegex = /(?:\/\*[\s\S]*?\*\/)|(?:\/\/[^\r\n]*)/g;
   let match;
@@ -225,24 +224,48 @@ function parseJS(base64Source, sourceUrl, depType) {
       }
     }
 
+const BLOCKED_LICENSE_TERMS = new Set([
+  "apache", "mit", "bsd", "gpl", "lgpl", "mpl", "isc", "copyright", "corp", "corporation",
+  "llc", "inc", "ltd", "gmbh", "ecmascript", "unicode", "rfc", "w3c", "iso", "ansi",
+  "standard", "specification", "version", "@version", "release", "build", "draft", "level",
+  "license", "@license", "preserve", "@preserve", "author", "@author", "all", "rights",
+  "reserved", "date", "year", "packaged", "bundle", "compiler", "runtime", "minified",
+  "this", "http", "https", "www", "github", "gitlab", "source", "file", "project",
+  "free", "pro", "icons", "fonts", "core", "edition", "commercial", "community", "loader",
+  "full", "plugin", "plugins", "theme", "themes", "ui", "assets", "dist", "build"
+]);
+const STRICT_SEMVER_REGEX = /^\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?$/;
+
     // License Extraction
     if (!comment.startsWith("/*!") && !comment.includes("@license") && !comment.includes("@preserve")) {
       continue;
     }
-    const nameVerRegex = /([a-zA-Z0-9_\-\.\@]{2,})\s*(?:v|version\s+|@version\s+|@)?(\d+\.\d+\.\d+(?:-[a-zA-Z0-9\.]+)?)/ig;
+    const nameVerRegex = /([a-zA-Z0-9_\-\.\@]{2,})\s*(?:v|version\s+|@version\s+|@)?(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9\.]+)?)/ig;
     let nvMatch;
     while ((nvMatch = nameVerRegex.exec(comment)) !== null) {
       let depName = nvMatch[1];
       const depVer = nvMatch[2];
-      const ignoreWords = ["@version", "version", "license", "copyright", "release", "build", "this"];
-      if (ignoreWords.includes(depName.toLowerCase())) continue;
-      
-      // Inject as an AssignmentExpression so js_version_extractor natively picks it up
+
+      // Strip leading/trailing punctuation cleanly
+      depName = depName.replace(/^[.:,;\-_/!*#@]+/, (m) => m.includes('@') ? '@' : '').replace(/[-_.:,;\/!*#]+$/, '');
+      if (!depName || depName.length < 2) continue;
+      if (depName.endsWith("-") || depName.endsWith("_")) continue;
+
+      // Font Awesome check
+      if (/font\s*awesome/i.test(comment) && (depName.toLowerCase() === "free" || depName.toLowerCase() === "pro")) {
+        depName = "@fortawesome/fontawesome-free";
+      }
+
+      if (BLOCKED_LICENSE_TERMS.has(depName.toLowerCase())) continue;
+      if (!STRICT_SEMVER_REGEX.test(depVer)) continue;
+
+      // Inject as an AssignmentExpression marked with isLicenseDep so js_version_extractor natively picks it up
       licenseDeps.push({
           type: "AssignmentExpression",
+          isLicenseDep: true,
           left: {
             type: "MemberExpression",
-            object: { type: "Identifier", name: depName },
+            object: { type: "Identifier", name: depName, isLicenseDep: true },
             property: { type: "Identifier", name: "version" }
           },
           right: { type: "Literal", value: depVer, raw: `"${depVer}"` },

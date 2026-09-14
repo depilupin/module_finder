@@ -2,8 +2,9 @@ import os
 import json
 import re
 import base64
-import select
 import time
+import queue
+import threading
 import subprocess
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -85,6 +86,8 @@ class JavaParserService(BaseService):
         if not data: return
         
         proc = self.pool.acquire()
+        # BUG-01/03 FIX: released flag ensures exactly one pool return on all paths
+        released = False
         try:
             chunk_size = 1024 * 32
             b64 = base64.b64encode(data.encode('utf-8')).decode('utf-8')
@@ -94,19 +97,49 @@ class JavaParserService(BaseService):
             proc.stdin.write(f"EXECUTE|{url}\n")
             proc.stdin.flush()
 
-            timeout = time.time() + 10
+            q = queue.Queue()
+            def _reader():
+                try:
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            q.put(None)
+                            break
+                        q.put(line)
+                        if line.strip() == "IPC_DONE":
+                            break
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=_reader, daemon=True)
+            t.start()
+
             buffer = []
-            
-            while time.time() < timeout:
-                line = proc.stdout.readline()
-                if not line: break
+            timed_out = False
+            deadline = time.time() + 10
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                
+                try:
+                    line = q.get(timeout=remaining)
+                except queue.Empty:
+                    timed_out = True
+                    break
+                    
+                if line is None:
+                    break
                 line = line.strip()
                 if line == "IPC_DONE":
                     break
                 if line.startswith("{"):
                     buffer.append(line + "\n")
-            else:
-                proc = self.pool.recreate(proc)
+
+            if timed_out:
+                released = True
+                self.pool.recreate(proc)
                 return
 
             if buffer and file_lock:
@@ -115,12 +148,16 @@ class JavaParserService(BaseService):
                         f.writelines(buffer)
                         
             if proc.poll() is not None:
+                released = True
                 self.pool.recreate(proc)
             else:
+                released = True
                 self.pool.release(proc)
         except Exception as e:
             log.error(f"Java AST error on {url}: {e}")
-            proc = self.pool.recreate(proc)
+        finally:
+            if not released:
+                self.pool.recreate(proc)
 
     def _parse_pom_xml(self, url, result_file, file_lock):
         data = in_memory_fetch(url, as_json=False, silent=True)
