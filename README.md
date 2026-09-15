@@ -90,8 +90,10 @@ uv sync
 
 # 3. Compile the Java AST Daemon and pull JS/PHP dependencies
 #    (Automated on first run, or pre-built manually)
-cd src/backend/services/js_parser && npm install && cd -
-cd src/backend/services/php_parser && composer install --no-dev --optimize-autoloader && cd -
+```docker run -it --rm \
+  -v "$(pwd)/output:/app/output" \
+  -v "$(pwd)/.cache:/app/.cache" \
+  module-finder
 ```
 
 ---
