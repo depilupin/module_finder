@@ -90,7 +90,7 @@ uv sync
 
 # 3. Compile the Java AST Daemon and pull JS/PHP dependencies
 #    (Automated on first run, or pre-built manually)
-```docker run -it --rm \
+docker run -it --rm \
   -v "$(pwd)/output:/app/output" \
   -v "$(pwd)/.cache:/app/.cache" \
   module-finder
