@@ -63,8 +63,10 @@ def parse_python(source_code, source_url):
             print(json.dumps({
                 "type": "python_package",
                 "filename": source_url,
+                "sourceEndpoint": source_url,
                 "dependency": dep,
-                "version": ""
+                "version": "",
+                "evidence": ["IMPORT"],
             }))
     except Exception as e:
         print(json.dumps({"error": str(e)}), file=sys.stderr)

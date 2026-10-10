@@ -1,6 +1,6 @@
 from src.backend.services.base import BaseService
 from src.backend.core.registry import ServiceRegistry
-from src.backend.services.recon.enumeration import find_alive_subdomains, enumerate_paths
+from src.backend.services.recon.enumeration import discover_additional_hosts, find_alive_subdomains, enumerate_paths
 from utils.logger import get_logger
 
 log = get_logger()
@@ -20,6 +20,9 @@ class ReconService(BaseService):
             if c1 == 0:
                 log.error("No subdomains found. WAF blocked or invalid target?")
                 return {"success": False}
+            extra_hosts = discover_additional_hosts(target, None, self.config)
+            if extra_hosts:
+                log.info(f"Discovered {len(extra_hosts)} additional related hosts for: {target}")
             c2 = enumerate_paths(alive_file, paths_file, self.config)
             if c2 == 0:
                 log.error("No paths found by Katana. WAF blocked?")

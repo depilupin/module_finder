@@ -16,7 +16,15 @@ def is_php_manifest(url):
     return url.endswith('composer.json') or url.endswith('composer.lock')
 
 def is_python_manifest(url):
-    return url.endswith('requirements.txt') or url.endswith('Pipfile') or url.endswith('Pipfile.lock') or url.endswith('pyproject.toml')
+    return (
+        url.endswith('requirements.txt')
+        or url.endswith('Pipfile')
+        or url.endswith('Pipfile.lock')
+        or url.endswith('pyproject.toml')
+        or url.endswith('poetry.lock')
+        or url.endswith('environment.yml')
+        or url.endswith('environment.yaml')
+    )
 
 def is_java_manifest(url):
     return url.endswith('pom.xml') or url.endswith('build.gradle') or url.endswith('build.gradle.kts')
@@ -27,3 +35,7 @@ def is_wp_manifest(url):
         or ('/wp-content/plugins/' in url and url.endswith('readme.txt'))
         or ('/wp-content/themes/' in url and url.endswith('style.css'))
     )
+
+
+def is_har_file(url):
+    return url.lower().endswith('.har')

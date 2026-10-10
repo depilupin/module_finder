@@ -69,7 +69,7 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
     "bold", "italic", "underline", "line-through", "system", "file", "root"
   ]);
 
-  function add(dep, version, line) {
+  function add(dep, version, line, versionSource = "runtime") {
     if (!dep || typeof dep !== "string") return;
     // Strip query strings, hashes, and any boundary punctuation
     dep = dep.split("?")[0].split("#")[0].trim();
@@ -143,7 +143,32 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
         if (/[?!=$;*~]/.test(dep)) return; 
     }
 
-    results.push({ dep, version: version || "", line: line || 0 });
+    const normalizedVersion = version || "";
+    const confidence = normalizedVersion ? 0.96 : 0.6;
+    const evidenceBySource = {
+      import: "IMPORT",
+      "dynamic_import": "DYNAMIC_IMPORT",
+      require: "REQUIRE",
+      "require.resolve": "REQUIRE_RESOLVE",
+      "import.meta.resolve": "DYNAMIC_IMPORT",
+      "system.import": "DYNAMIC_IMPORT",
+      importScripts: "DYNAMIC_IMPORT",
+      define: "AMD_IMPORT",
+      importmap: "IMPORT_MAP",
+      cdn: "CDN_URL",
+      license: "LICENSE",
+      runtime: "RUNTIME_VERSION",
+      bundler: "BUNDLER_RUNTIME",
+      url: "ASSET_URL",
+    };
+    results.push({
+      dep,
+      version: normalizedVersion,
+      line: line || 0,
+      versionSource: versionSource || "runtime",
+      confidence,
+      evidence: [evidenceBySource[versionSource] || "RUNTIME"],
+    });
   }
 
   function line(node) {
@@ -153,7 +178,63 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
   function checkCdn(str, ln) {
     for (const pat of CDN_PATTERNS) {
       const m = str.match(pat);
-      if (m) { add(m[1], m[2], ln); return; }
+      if (m) { add(m[1], m[2], ln, "cdn"); return; }
+    }
+  }
+
+  const BUNDLER_RUNTIME_PATTERNS = [
+    { name: "webpack", patterns: [/__webpack_require__/, /webpackJsonp/, /webpackRuntime/, /webpackChunk/, /webpack/gi] },
+    { name: "vite", patterns: [/__vite__/, /vite\/client/, /vite/gi] },
+    { name: "rollup", patterns: [/rollupPlugin/, /rollup/, /@rollup/gi] },
+    { name: "parcel", patterns: [/parcelRequire/, /parcel/, /@parcel/gi] },
+    { name: "esbuild", patterns: [/__esbuild/, /esbuild/, /esbuild/gi] },
+    { name: "rspack", patterns: [/rspack/, /__rspack__/gi] },
+    { name: "turbopack", patterns: [/turbopack/, /__turbo/, /@vercel\/turbopack/gi] },
+  ];
+
+  function detectBundlerRuntime(value) {
+    if (typeof value !== "string") return [];
+    const normalized = value.toLowerCase();
+    const hits = [];
+    for (const entry of BUNDLER_RUNTIME_PATTERNS) {
+      if (entry.patterns.some((regex) => regex.test(value))) {
+        hits.push(entry.name);
+      }
+    }
+    if (!hits.length && /importmap|imports\s*:\s*\{/.test(normalized)) {
+      hits.push("importmap");
+    }
+    return hits;
+  }
+
+  function maybeAddImportMap(value, ln) {
+    if (typeof value !== "string") return;
+    try {
+      const parsed = JSON.parse(value);
+      const candidates = [];
+      const walkImportMap = (node) => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          for (const item of node) walkImportMap(item);
+          return;
+        }
+        if (node.imports && typeof node.imports === "object") {
+          for (const [name, dep] of Object.entries(node.imports)) {
+            if (typeof dep === "string") candidates.push({ dep, source: "importmap" });
+            if (typeof dep === "object" && dep && typeof dep.default === "string") candidates.push({ dep: dep.default, source: "importmap" });
+          }
+        }
+        if (node.scopes && typeof node.scopes === "object") {
+          for (const scope of Object.values(node.scopes)) walkImportMap(scope);
+        }
+        for (const child of Object.values(node)) {
+          if (child && typeof child === "object") walkImportMap(child);
+        }
+      };
+      walkImportMap(parsed);
+      for (const candidate of candidates) add(candidate.dep, "", ln, candidate.source || "importmap");
+    } catch (_) {
+      // Value is not valid JSON, ignore.
     }
   }
 
@@ -175,7 +256,7 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
     // ImportDeclaration: import x from "react"
     if (t === "ImportDeclaration" && node.source?.value) {
       const pkg = node.source.value;
-      add(pkg, "", line(node));
+      add(pkg, "", line(node), "import");
       if (Array.isArray(node.specifiers)) {
         for (const spec of node.specifiers) {
           if (spec?.local?.name) {
@@ -187,17 +268,31 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
 
     // ImportExpression: import("react")
     if (t === "ImportExpression" && node.source?.value) {
-      add(node.source.value, "", line(node));
+      add(node.source.value, "", line(node), "dynamic_import");
     }
 
-    // CallExpression: require(), define(), System.import(), importScripts()
+    // CallExpression: require(), define(), System.import(), importScripts(), require.resolve()
     if (t === "CallExpression") {
       const c = node.callee;
       const args = node.arguments || [];
 
       // require("axios")
       if (c?.name === "require" && args[0]?.value) {
-        add(args[0].value, "", line(node));
+        add(args[0].value, "", line(node), "require");
+      }
+
+      // require.resolve("axios")
+      if (c?.type === "MemberExpression" && c.object?.name === "require" && c.property?.name === "resolve") {
+        for (const a of args) {
+          if (typeof a?.value === "string") add(a.value, "", line(node), "require.resolve");
+        }
+      }
+
+      // import.meta.resolve("axios")
+      if (c?.type === "MemberExpression" && c.object?.type === "MetaProperty" && c.object.meta?.name === "import" && c.property?.name === "resolve") {
+        for (const a of args) {
+          if (typeof a?.value === "string") add(a.value, "", line(node), "import.meta.resolve");
+        }
       }
 
       // define(["react", "vue"]) or define("module/name", ["dep1", "dep2"], ...)
@@ -208,7 +303,7 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
         for (const a of args) {
           if (a.type === "ArrayExpression") {
             for (const el of a.elements || []) {
-              if (typeof el?.value === "string") add(el.value, "", line(node));
+              if (typeof el?.value === "string") add(el.value, "", line(node), "define");
             }
           }
         }
@@ -217,15 +312,23 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
       // System.import("vue")
       if (c?.type === "MemberExpression" && c.object?.name === "System" &&
         c.property?.name === "import" && args[0]?.value) {
-        add(args[0].value, "", line(node));
+        add(args[0].value, "", line(node), "system.import");
       }
 
       // importScripts("firebase.js")
       if (c?.name === "importScripts") {
         for (const a of args) {
-          if (typeof a?.value === "string") add(a.value, "", line(node));
+          if (typeof a?.value === "string") add(a.value, "", line(node), "importScripts");
         }
       }
+    }
+
+    // Import maps can be configured as JSON in <script type="importmap"> ... </script>
+    if (t === "Literal" && typeof node.value === "string") {
+      const runtimeHits = detectBundlerRuntime(node.value);
+      for (const runtime of runtimeHits) add(runtime, "", line(node), "bundler");
+      maybeAddImportMap(node.value, line(node));
+      checkCdn(node.value, line(node));
     }
 
     // new URL("./a.js", import.meta.url)
@@ -236,7 +339,7 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
         second?.type === "MemberExpression" &&
         second.object?.type === "MetaProperty" &&
         second.property?.name === "url") {
-        add(args[0].value, "", line(node));
+        add(args[0].value, "", line(node), "url");
       }
     }
 
@@ -255,16 +358,16 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
       // Only accept if version looks like a semantic version
       if (/^\d+(\.\d+)*(-[a-zA-Z0-9.-]+)?$/.test(verVal)) {
         if (node.isLicenseDep || node.left.object.isLicenseDep) {
-          add(objName, verVal, line(node));
+          add(objName, verVal, line(node), "license");
         } else {
           const lowerObj = objName.toLowerCase();
           if (!BLOCKED_VERSION_OBJECTS.has(lowerObj)) {
             if (knownImportedIdentifiers.has(objName)) {
               const actualPkg = knownImportedIdentifiers.get(objName);
-              add(actualPkg, verVal, line(node));
+              add(actualPkg, verVal, line(node), "runtime");
             } else if (KNOWN_LIBRARY_GLOBAL_NAMES.has(lowerObj)) {
               const mapped = lowerObj === "$" ? "jquery" : (lowerObj === "_" ? "lodash" : lowerObj);
-              add(mapped, verVal, line(node));
+              add(mapped, verVal, line(node), "runtime");
             }
           }
         }
@@ -280,12 +383,19 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
 
   walk(ast);
 
-  // deduplicate: keep one entry per dep, prefer the one with a version
+  // Deduplicate by dependency while retaining all extraction evidence.
   const seen = new Map();
   for (const r of results) {
     const existing = seen.get(r.dep);
-    if (!existing || (!existing.version && r.version)) {
+    if (!existing) {
       seen.set(r.dep, r);
+    } else {
+      existing.evidence = Array.from(new Set([...(existing.evidence || []), ...(r.evidence || [])]));
+      if (!existing.version && r.version) {
+        existing.version = r.version;
+        existing.versionSource = r.versionSource;
+        existing.confidence = r.confidence;
+      }
     }
   }
   const unique = Array.from(seen.values());
@@ -299,7 +409,16 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
   }
   const out = [];
   for (const r of unique) {
-    out.push(JSON.stringify({type: depType, filename: fname, dependency: r.dep, version: r.version || ""}));
+    out.push(JSON.stringify({
+      type: depType,
+      filename: fname,
+      dependency: r.dep,
+      version: r.version || "",
+      versionSource: r.versionSource || "runtime",
+      confidence: typeof r.confidence === "number" ? r.confidence : (r.version ? 0.96 : 0.6),
+      evidence: r.evidence || ["RUNTIME"],
+      sourceEndpoint: fname,
+    }));
   }
   if (out.length) {
     console.log(out.join("\n"));
@@ -323,4 +442,3 @@ if (require.main === module) {
 }
 
 module.exports = { extractDependencies };
-

@@ -20,6 +20,7 @@ from src.backend.services.js_parser.parsers.json_map_parser import (
     extract_dependencies_from_package_json,
     extract_dependencies_from_package_lock_json,
     extract_dependencies_from_js_map,
+    extract_dependencies_from_har,
 )
 import src.backend.services.js_parser.parsers.json_map_parser as json_map_mod
 from tests.conftest import read_results, dep_names, dep_map, require_node
@@ -115,10 +116,14 @@ class TestPackageLockJson:
         }
         mocker.patch(JSON_MAP_FETCH, return_value=data)
         extract_dependencies_from_package_lock_json("http://x/package-lock.json", out, None, lock)
-        m = dep_map(read_results(out))
+        rows = read_results(out)
+        m = dep_map(rows)
         assert m["express"] == "4.18.2"
         assert m["lodash"] == "4.17.21"
         assert "" not in m, "Root project entry must be skipped"
+        express = next(row for row in rows if row["dependency"] == "express")
+        assert express["sourceEndpoint"] == "http://x/package-lock.json"
+        assert {"PACKAGE_LOCK", "NODE_MODULES"}.issubset(express["evidence"])
 
     def test_scoped_packages_in_lock(self, tmp_path, lock, mocker):
         out = str(tmp_path / "out.jsonl")
@@ -156,6 +161,30 @@ class TestPackageLockJson:
 
 # ─── Source maps (.js.map) ────────────────────────────────────────────────────
 
+class TestHar:
+
+    def test_har_entries_produce_package_names(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {
+            "log": {
+                "entries": [
+                    {"request": {"url": "https://cdn.jsdelivr.net/npm/react@18.2.0/index.js"}, "response": {"content": {"text": "import 'lodash';"}}},
+                    {"request": {"url": "https://example.com/@babel/runtime/helpers.js"}, "response": {"content": {"text": ""}}},
+                ]
+            }
+        }
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_har("http://x/trace.har", out, None, lock)
+        rows = read_results(out)
+        names = dep_names(rows)
+        assert "react" in names
+        assert "lodash" in names
+        assert "@babel/runtime" in names
+        react = next(row for row in rows if row["dependency"] == "react")
+        assert react["sourceEndpoint"] == "https://cdn.jsdelivr.net/npm/react@18.2.0/index.js"
+        assert "HAR_REQUEST_URL" in react["evidence"]
+
+
 class TestJsMap:
 
     def test_node_modules_extracted(self, tmp_path, lock, mocker):
@@ -176,6 +205,30 @@ class TestJsMap:
         mocker.patch(JSON_MAP_FETCH, return_value=data)
         extract_dependencies_from_js_map("http://x/bundle.js.map", out, None, lock)
         names = dep_names(read_results(out))
+        assert "@babel/runtime" in names
+
+    def test_pnpm_store_path_from_map(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {"sources": [
+            "webpack://./node_modules/.pnpm/react@18.2.0/node_modules/react/index.js",
+            "webpack://./node_modules/.pnpm/@babel+runtime@7.23.0/node_modules/@babel/runtime/helpers/asyncToGenerator.js",
+        ]}
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_js_map("http://x/bundle.js.map", out, None, lock)
+        names = dep_names(read_results(out))
+        assert "react" in names
+        assert "@babel/runtime" in names
+
+    def test_nested_node_modules_path_from_map(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {"sources": [
+            "webpack:///node_modules/outer/node_modules/react/index.js",
+            "webpack:///node_modules/outer/node_modules/@babel/runtime/helpers/asyncToGenerator.js",
+        ]}
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_js_map("http://x/bundle.js.map", out, None, lock)
+        names = dep_names(read_results(out))
+        assert "react" in names
         assert "@babel/runtime" in names
 
     def test_non_node_modules_sources_ignored(self, tmp_path, lock, mocker):
@@ -223,6 +276,21 @@ class TestJsAst:
         names = dep_names(read_results(out))
         assert "express" in names
         assert "lodash" in names
+
+    def test_dynamic_import_and_require_evidence_are_retained(self, fresh_service, mocker, tmp_path, lock):
+        out = str(tmp_path / "out.jsonl")
+        self._js_run(
+            fresh_service,
+            mocker,
+            "import axios from 'axios';\n"
+            "const later = import('axios');\n"
+            "const lodash = require('axios');",
+            out,
+            lock,
+        )
+        row = next(row for row in read_results(out) if row["dependency"] == "axios")
+        assert {"IMPORT", "DYNAMIC_IMPORT", "REQUIRE"}.issubset(row["evidence"])
+        assert row["sourceEndpoint"] == "http://x/bundle.js"
 
     def test_syntax_error_no_crash(self, fresh_service, mocker, tmp_path, lock):
         out = str(tmp_path / "out.jsonl")

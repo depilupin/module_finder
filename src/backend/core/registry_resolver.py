@@ -202,6 +202,94 @@ def _is_php_local(name: str) -> bool:
     return False
 
 
+def _infer_version_source(entry: dict) -> str:
+    """Return the most likely source for a discovered version string."""
+    e_type = entry.get("type")
+    if e_type in {"package_json", "package_lock"}:
+        return "manifest"
+    if e_type == "map":
+        return "source_map"
+    if e_type in {"js", "source"}:
+        return "runtime"
+    if entry.get("filename", "").endswith(".map"):
+        return "source_map"
+    return "manifest" if entry.get("version") else "unknown"
+
+
+def _risk_score(classification: str | None, is_public: bool | None = None) -> int:
+    """Return a coarse numeric triage score for downstream dashboards."""
+    risk = (classification or "").upper()
+    if risk in {"PUBLIC", "KNOWN_PUBLIC"}:
+        return 0
+    if risk == "STDLIB_OR_LOCAL":
+        return 15
+    if risk == "UNCLAIMED_PUBLIC":
+        return 75
+    if risk == "SCOPED_PRIVATE_CLAIMED_ORG":
+        return 80
+    if risk == "SCOPED_PRIVATE_UNCLAIMED_ORG":
+        return 90
+    if is_public is False:
+        return 60
+    return 0
+
+
+def _risk_reason(classification: str | None, is_public: bool | None = None) -> str:
+    """Return a short human-readable explanation for the risk label."""
+    risk = (classification or "").upper()
+    if risk == "PUBLIC":
+        return "public package confirmed in canonical registry"
+    if risk == "STDLIB_OR_LOCAL":
+        return "stdlib/local module or private local include"
+    if risk == "UNCLAIMED_PUBLIC":
+        return "package name exists publicly but ownership does not match expected private scope"
+    if risk == "SCOPED_PRIVATE_CLAIMED_ORG":
+        return "private scoped package claimed by org; namespace ownership does not match public registry"
+    if risk == "SCOPED_PRIVATE_UNCLAIMED_ORG":
+        return "private scoped package is unclaimed in public registry; high dependency confusion risk"
+    if is_public is False:
+        return "private or non-public dependency detected"
+    return "default public classification"
+
+
+def _risk_tier(score: int | float | None) -> str:
+    """Convert a numeric triage score into a coarse risk tier."""
+    try:
+        score_value = int(score)
+    except (TypeError, ValueError):
+        return "LOW"
+    if score_value >= 90:
+        return "CRITICAL"
+    if score_value >= 75:
+        return "HIGH"
+    if score_value >= 40:
+        return "MEDIUM"
+    return "LOW"
+
+
+def _exact_version_for_osv(value: object) -> str | None:
+    """Return a concrete version OSV can match, excluding version ranges."""
+    if not isinstance(value, str):
+        return None
+
+    version = value.strip()
+    if version.startswith("=="):
+        version = version[2:]
+    elif version.startswith("="):
+        version = version[1:]
+
+    if re.search(r"(?:^|\.)[xX*](?:$|\.)", version):
+        return None
+
+    if not re.fullmatch(
+        r"[vV]?\d+(?:\.\d+)*(?:[A-Za-z][A-Za-z0-9.-]*|[-+._][A-Za-z0-9][A-Za-z0-9.+_-]*)?",
+        version,
+    ):
+        return None
+
+    return version[1:] if version[:1].lower() == "v" else version
+
+
 # ── Registry URL builders ─────────────────────────────────────────────────
 
 def _npm_url(name: str) -> str:
@@ -250,6 +338,7 @@ def _wp_theme_url(slug: str) -> str:
 TYPE_TO_REGISTRY = {
     "js":            ("npm",       _npm_url,       "HEAD", None),
     "source":        ("npm",       _npm_url,       "HEAD", None),
+    "har":           ("npm",       _npm_url,       "HEAD", None),
     "package_json":  ("npm",       _npm_url,       "HEAD", None),
     "package_lock":  ("npm",       _npm_url,       "HEAD", None),
     "map":           ("npm",       _npm_url,       "HEAD", None),
@@ -482,10 +571,40 @@ class RegistryResolver:
                 entry["isPublic"] = is_pub
                 entry["confusionRisk"] = risk
 
-        # 5. OSV.dev Batch Vulnerability Correlation
-        self.correlate_vulnerabilities(entries)
+        # 5. Stamp version provenance, runtime evidence, and a canonical classification label.
+        for entry in entries:
+            version = str(entry.get("version", "") or "").strip()
+            entry.setdefault("sourceEndpoint", entry.get("filename") or entry.get("url") or "unknown")
+            entry.setdefault("versionSource", entry.get("versionSource") or _infer_version_source(entry))
+            entry["runtimeObserved"] = entry.get("type") in {"js", "source", "map"}
+            evidence = entry.get("evidence")
+            if not isinstance(evidence, list):
+                evidence = [evidence] if evidence else []
+            if not evidence:
+                evidence = [entry.get("type") or "unknown"]
+            version_evidence = entry.get("versionSource") or "unknown"
+            if version_evidence not in evidence:
+                evidence.append(version_evidence)
+            entry["evidence"] = evidence
+            classification = entry.get("classification") or entry.get("confusionRisk") or (
+                "PUBLIC" if entry.get("isPublic", True) else "UNCLAIMED_PUBLIC"
+            )
+            entry["classification"] = classification
+            entry["riskScore"] = entry.get("riskScore", _risk_score(classification, entry.get("isPublic")))
+            entry["riskReason"] = entry.get("riskReason") or _risk_reason(classification, entry.get("isPublic"))
+            entry["riskTier"] = entry.get("riskTier") or _risk_tier(entry["riskScore"])
+            entry["riskSummary"] = entry.get("riskSummary") or f"{entry['classification']} ({entry['riskTier']}): {entry['riskReason']}"
+            entry["normalizedDependency"] = entry.get("normalizedDependency") or (dep if dep else entry.get("dependency"))
+            if version:
+                entry.setdefault("confidence", entry.get("confidence", 0.96 if entry.get("versionSource") != "manifest" else 1.0))
+            else:
+                entry.setdefault("confidence", entry.get("confidence", 0.0))
 
-        # 6. Atomic rewrite JSONL
+        # 6. OSV.dev Batch Vulnerability Correlation
+        self.correlate_vulnerabilities(entries)
+        self.cache.flush()
+
+        # 7. Atomic rewrite JSONL
         tmp_path = result_file + ".tmp"
         with open(tmp_path, "w") as f:
             for entry in entries:
@@ -515,8 +634,8 @@ class RegistryResolver:
             entry["vulnerabilities"] = []
             if not entry.get("isPublic", False):
                 continue
-            ver = entry.get("version", "").strip().lstrip("=^~<>vV")
-            if not ver or not re.search(r'\d', ver):
+            ver = _exact_version_for_osv(entry.get("version"))
+            if not ver:
                 continue
             etype = entry.get("type", "")
             eco = ECOSYSTEM_MAP.get(etype)

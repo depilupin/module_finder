@@ -1,6 +1,6 @@
 import pytest
 from unittest.mock import MagicMock
-from utils.fetcher import in_memory_fetch
+from utils.fetcher import in_memory_fetch, registry_check
 
 def test_fetch_success(mocker):
     mock_get = mocker.patch("requests.Session.get")
@@ -11,6 +11,43 @@ def test_fetch_success(mocker):
 
     result = in_memory_fetch("http://test.com/data.txt")
     assert result == "success data"
+
+
+def test_fetch_uses_tls_verification_by_default(mocker):
+    mock_get = mocker.patch("requests.Session.get")
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_response.text = "success data"
+    mock_get.return_value = mock_response
+
+    in_memory_fetch("https://test.com/data.txt")
+    assert mock_get.call_args.kwargs["verify"] is True
+
+
+def test_registry_check_uses_tls_verification_by_default(mocker):
+    mock_request = mocker.patch("requests.Session.request")
+    mock_response = MagicMock()
+    mock_response.status_code = 200
+    mock_request.return_value = mock_response
+
+    registry_check("https://example.com/package")
+    assert mock_request.call_args.kwargs["verify"] is True
+
+
+@pytest.mark.parametrize(
+    ("status_code", "expected"),
+    [(200, True), (404, False), (403, None), (429, None), (500, None)],
+)
+def test_registry_check_only_classifies_definitive_statuses(
+    mocker, status_code, expected
+):
+    mock_request = mocker.patch("requests.Session.request")
+    mock_response = MagicMock()
+    mock_response.status_code = status_code
+    mock_request.return_value = mock_response
+
+    assert registry_check("https://example.com/package") is expected
+
 
 def test_fetch_json_success(mocker):
     mock_get = mocker.patch("requests.Session.get")

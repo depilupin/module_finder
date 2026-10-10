@@ -98,10 +98,17 @@ class TestPomXml:
         _run(fresh_service, mocker, "http://x/pom.xml", "", result_file, lock)
         assert read_results(result_file) == []
 
-    def test_malformed_xml_no_crash(self, fresh_service, mocker, result_file, lock):
-        _run(fresh_service, mocker, "http://x/pom.xml",
-             "<project><dependencies><dep>UNCLOSED", result_file, lock)
-        # Must not raise; output may be empty
+    def test_malformed_xml_is_reported(self, fresh_service, mocker, result_file, lock):
+        mocker.patch.object(
+            java_srv, "in_memory_fetch",
+            return_value="<project><dependencies><dep>UNCLOSED",
+        )
+        with pytest.raises(ValueError, match="Invalid Maven POM XML"):
+            fresh_service.execute({
+                "url": "http://x/pom.xml",
+                "result_file": str(result_file),
+                "file_lock": lock,
+            })
         assert read_results(result_file) == []
 
     def test_no_duplicates(self, fresh_service, mocker, result_file, lock):

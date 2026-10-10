@@ -4,9 +4,10 @@ import queue
 import concurrent.futures
 import time
 from src.backend.core.registry import ServiceRegistry
+from src.backend.core.failure_tracker import FailureTracker
 from src.backend.services.recon.checker import find_root_files
 from utils.patterns import (
-    is_js_file, is_package_json, is_package_lock_json, is_js_map,
+    is_js_file, is_package_json, is_package_lock_json, is_js_map, is_har_file,
     is_php_manifest, is_python_manifest,
     is_java_manifest, is_wp_manifest
 )
@@ -34,6 +35,7 @@ def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, outp
 
     recon = ServiceRegistry.get_service("recon")()
     recon.initialize(config)
+    failure_tracker = FailureTracker()
 
     # Determine enabled services from config
     enabled = config.get("extractor", {}).get("enabled_services", ["js", "php", "python", "java", "wp"])
@@ -89,8 +91,11 @@ def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, outp
 
         if paths_file and os.path.exists(paths_file):
             on_phase("Phase 4: Parallel AST Parsing & Manifest Extraction")
-            _run_parsing_phase(paths_file, result_file, parsers, file_lock, config,
-                               on_parsing_start, on_parsing_progress, on_parsing_error, on_interrupt)
+            _run_parsing_phase(
+                paths_file, result_file, parsers, file_lock, config,
+                on_parsing_start, on_parsing_progress, on_parsing_error,
+                on_interrupt, failure_tracker,
+            )
 
         # Phase 5: Registry Enrichment — verify isPublic for each dependency
         if os.path.exists(result_file):
@@ -108,6 +113,13 @@ def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, outp
                     log.error(f"Registry enrichment failed: {e}")
 
     finally:
+        failure_path = os.path.join(output_dir, "failures.jsonl")
+        try:
+            failure_count = failure_tracker.write_jsonl(failure_path)
+            if failure_count:
+                log.warning(f"Recorded {failure_count} parser failure(s) in {failure_path}")
+        except OSError as e:
+            log.error(f"Failed to write parser failure log {failure_path}: {e}")
         recon.cleanup()
         for p in parsers.values():
             p.cleanup()
@@ -118,7 +130,7 @@ def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, outp
                 except OSError as e:
                     log.warning(f"Failed to delete temporary file {f}: {e}")
 
-def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_start, on_progress, on_error, on_interrupt):
+def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_start, on_progress, on_error, on_interrupt, failure_tracker=None):
     lines_data = []  # list of (url, sub_type, service_key)
     counts = {"lock": 0, "pkg": 0, "map": 0, "js": 0, "src": 0, "php": 0, "python": 0, "java": 0, "wp": 0}
     with open(path_file, 'r') as f:
@@ -131,6 +143,7 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
             if is_package_lock_json(url): cat, srv = "lock", "js"
             elif is_package_json(url):    cat, srv = "pkg", "js"
             elif is_js_map(url):          cat, srv = "map", "js"
+            elif is_har_file(url):        cat, srv = "har", "js"
             elif is_js_file(url):         cat, srv = "js", "js"
             elif is_wp_manifest(url):     cat, srv = "wp", "wp"
             elif url.endswith(".py") or is_python_manifest(url): cat, srv = "python", "python"
@@ -179,8 +192,11 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
                         "result_file": result_file, "file_lock": file_lock,
                         "dynamic_tasks_queue": dynamic_tasks_queue
                     }
-                    future = executor.submit(parsers["js"].execute, payload)
+                    future = executor.submit(
+                        _execute_tracked_parser, parsers["js"], payload, failure_tracker
+                    )
                     future.cat = "map"
+                    future.url = map_url
                     active_futures.add(future)
                     on_progress("map_total", 1)
 
@@ -192,8 +208,11 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
                             "result_file": result_file, "file_lock": file_lock,
                             "dynamic_tasks_queue": dynamic_tasks_queue
                         }
-                        future = executor.submit(parsers[srv].execute, payload)
+                        future = executor.submit(
+                            _execute_tracked_parser, parsers[srv], payload, failure_tracker
+                        )
                         future.cat = cat
+                        future.url = url
                         active_futures.add(future)
                     except StopIteration:
                         generator_exhausted = True
@@ -208,7 +227,12 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
                             res = future.result()
                             if isinstance(res, dict) and not res.get("success"):
                                 on_error(res.get("error", "Unknown error"))
+                                log.warning(
+                                    f"Parser failed for {future.url}: "
+                                    f"{res.get('error', 'Unknown error')}"
+                                )
                         except Exception as e:
+                            log.error(f"Error processing {future.url}: {e}")
                             on_error(f"Error processing file: {e}")
             except KeyboardInterrupt:
                 now = time.time()
@@ -221,3 +245,19 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
         # BUG-21 FIX: Prevents the ThreadPoolExecutor from blocking the main thread
         # if the user presses Ctrl+C while workers are stuck or waiting for NetGuard.
         executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _execute_tracked_parser(parser, payload, failure_tracker):
+    url = payload.get("url", "unknown")
+    if failure_tracker is None:
+        return parser.execute(payload)
+    with failure_tracker.capture(url):
+        try:
+            result = parser.execute(payload)
+        except Exception as e:
+            failure_tracker.record_parse(url, success=False, error=e)
+            raise
+        success = not isinstance(result, dict) or result.get("success", True)
+        error = result.get("error") if isinstance(result, dict) else None
+        failure_tracker.record_parse(url, success=success, error=error)
+        return result

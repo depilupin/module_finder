@@ -207,34 +207,43 @@ function parseJS(base64Source, sourceUrl, depType) {
   // Extract license comments globally and search for JS Maps
   const licenseDeps = [];
   const commentRegex = /(?:\/\*[\s\S]*?\*\/)|(?:\/\/[^\r\n]*)/g;
+
+  function emitSourceMapDiscovery(comment) {
+    if (!sourceUrl) return;
+    const mapMatch = /(?:sourceMappingURL|sourceMappingURL\s*[:=])\s*([^\s\*]+)\b/i.exec(comment);
+    if (!mapMatch) return;
+
+    const candidate = mapMatch[1].trim();
+    if (!candidate || candidate === "data:") return;
+
+    try {
+      const mapUrl = new URL(candidate, sourceUrl).href;
+      if (!/^data:|^blob:/i.test(mapUrl)) {
+        console.log(JSON.stringify({ type: "_map_discovery", url: mapUrl }));
+      }
+    } catch (e) {
+      // invalid URL, ignore
+    }
+  }
+
   let match;
   while ((match = commentRegex.exec(source)) !== null) {
     const comment = match[0];
-    
-    // JS Map Extraction
-    if (comment.includes("sourceMappingURL=")) {
-      const mapMatch = /sourceMappingURL=([^\s]+)/.exec(comment);
-      if (mapMatch && sourceUrl) {
-        try {
-          const mapUrl = new URL(mapMatch[1], sourceUrl).href;
-          console.log(JSON.stringify({ type: "_map_discovery", url: mapUrl }));
-        } catch (e) {
-          // invalid URL, ignore
-        }
-      }
-    }
 
-const BLOCKED_LICENSE_TERMS = new Set([
-  "apache", "mit", "bsd", "gpl", "lgpl", "mpl", "isc", "copyright", "corp", "corporation",
-  "llc", "inc", "ltd", "gmbh", "ecmascript", "unicode", "rfc", "w3c", "iso", "ansi",
-  "standard", "specification", "version", "@version", "release", "build", "draft", "level",
-  "license", "@license", "preserve", "@preserve", "author", "@author", "all", "rights",
-  "reserved", "date", "year", "packaged", "bundle", "compiler", "runtime", "minified",
-  "this", "http", "https", "www", "github", "gitlab", "source", "file", "project",
-  "free", "pro", "icons", "fonts", "core", "edition", "commercial", "community", "loader",
-  "full", "plugin", "plugins", "theme", "themes", "ui", "assets", "dist", "build"
-]);
-const STRICT_SEMVER_REGEX = /^\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?$/;
+    // JS Map Extraction
+    emitSourceMapDiscovery(comment);
+
+    const BLOCKED_LICENSE_TERMS = new Set([
+      "apache", "mit", "bsd", "gpl", "lgpl", "mpl", "isc", "copyright", "corp", "corporation",
+      "llc", "inc", "ltd", "gmbh", "ecmascript", "unicode", "rfc", "w3c", "iso", "ansi",
+      "standard", "specification", "version", "@version", "release", "build", "draft", "level",
+      "license", "@license", "preserve", "@preserve", "author", "@author", "all", "rights",
+      "reserved", "date", "year", "packaged", "bundle", "compiler", "runtime", "minified",
+      "this", "http", "https", "www", "github", "gitlab", "source", "file", "project",
+      "free", "pro", "icons", "fonts", "core", "edition", "commercial", "community", "loader",
+      "full", "plugin", "plugins", "theme", "themes", "ui", "assets", "dist", "build"
+    ]);
+    const STRICT_SEMVER_REGEX = /^\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?$/;
 
     // License Extraction
     if (!comment.startsWith("/*!") && !comment.includes("@license") && !comment.includes("@preserve")) {

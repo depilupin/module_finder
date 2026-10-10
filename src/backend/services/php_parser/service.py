@@ -157,7 +157,10 @@ class PHPParserService(BaseService):
                 for pkg, ver in deps.items():
                     if pkg not in seen:
                         seen.add(pkg)
-                        buffer.append(json.dumps({"type": "php_package", "filename": url, "dependency": pkg, "version": ver}) + "\n")
+                        buffer.append(json.dumps({
+                            "type": "php_package", "filename": url, "sourceEndpoint": url,
+                            "dependency": pkg, "version": ver, "evidence": ["COMPOSER_JSON"],
+                        }) + "\n")
                         
         if buffer and file_lock:
             with file_lock:
@@ -178,7 +181,10 @@ class PHPParserService(BaseService):
                     ver = pkg.get("version", "")
                     if name and name not in seen:
                         seen.add(name)
-                        buffer.append(json.dumps({"type": "php_package", "filename": url, "dependency": name, "version": ver}) + "\n")
+                        buffer.append(json.dumps({
+                            "type": "php_package", "filename": url, "sourceEndpoint": url,
+                            "dependency": name, "version": ver, "evidence": ["COMPOSER_LOCK"],
+                        }) + "\n")
 
         if buffer and file_lock:
             with file_lock:

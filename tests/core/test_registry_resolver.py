@@ -568,3 +568,51 @@ class TestOsvVulnerabilityCorrelation:
         assert internal_entry["isPublic"] is False
         assert internal_entry["vulnerabilities"] == []
 
+    @patch("src.backend.core.registry_resolver.requests.post")
+    def test_osv_queries_only_concrete_versions(self, mock_post, tmp_path):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"results": [{"vulns": []}]}
+        mock_post.return_value = mock_resp
+
+        entries = [
+            {"type": "js", "dependency": "exact-pkg", "version": "v1.2.3", "isPublic": True},
+            {"type": "js", "dependency": "range-caret", "version": "^1.2.3", "isPublic": True},
+            {"type": "js", "dependency": "range-minimum", "version": ">=1.2.3", "isPublic": True},
+            {"type": "js", "dependency": "range-wildcard", "version": "1.2.x", "isPublic": True},
+            {"type": "js", "dependency": "range-union", "version": "1.2.3 || 2.0.0", "isPublic": True},
+        ]
+
+        resolver = _make_resolver(tmp_path)
+        resolver.correlate_vulnerabilities(entries)
+
+        queries = mock_post.call_args.kwargs["json"]["queries"]
+        assert queries == [
+            {
+                "package": {"name": "exact-pkg", "ecosystem": "npm"},
+                "version": "1.2.3",
+            }
+        ]
+
+    @patch("src.backend.core.registry_resolver.requests.post")
+    def test_osv_cache_is_persisted(self, mock_post, tmp_path):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"results": [{"vulns": []}]}
+        mock_post.return_value = mock_resp
+
+        result_file = tmp_path / "results.jsonl"
+        _write_jsonl(result_file, [
+            {"type": "js", "filename": "bundle.js", "dependency": "cached-pkg",
+             "version": "1.2.3", "isPublic": True},
+        ])
+        resolver = _make_resolver(tmp_path)
+        with patch(
+            "src.backend.core.registry_resolver.registry_check",
+            return_value=True,
+        ):
+            resolver.enrich(str(result_file))
+
+        from utils.registry_cache import RegistryCache
+        reloaded_cache = RegistryCache(str(tmp_path / ".cache"), ttl_seconds=86400)
+        assert reloaded_cache.get("osv", "npm:cached-pkg:1.2.3") == []

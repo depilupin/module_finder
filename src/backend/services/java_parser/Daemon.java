@@ -64,7 +64,9 @@ public class Daemon {
                             // contains quotes, backslashes, or control characters.
                             System.out.println(
                                 "{\"type\":\"java_package\",\"filename\":\"" + escapeJson(url) +
-                                "\",\"dependency\":\"" + escapeJson(dep) + "\",\"version\":\"\"}"
+                                "\",\"sourceEndpoint\":\"" + escapeJson(url) +
+                                "\",\"dependency\":\"" + escapeJson(dep) +
+                                "\",\"version\":\"\",\"evidence\":[\"JAVA_IMPORT\"]}"
                             );
                         }
                     } catch (Exception e) {

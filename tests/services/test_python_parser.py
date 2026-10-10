@@ -60,15 +60,45 @@ class TestRequirementsTxt:
         assert "django" in names
 
     def test_extras_stripped(self, fresh_service, mocker, result_file, lock):
-        # NOTE: The current regex in _parse_requirements does NOT match
-        # packages with extras syntax like requests[security]==2.31.0 because
-        # '[' is not in the character class. This is a known limitation.
-        # The service silently skips the line rather than crashing.
         _run(fresh_service, mocker, "http://x/requirements.txt",
              "requests[security]==2.31.0", result_file, lock)
         rows = read_results(result_file)
-        # Behaviour: empty output (no crash). Once extras support is added, update assertion.
-        assert isinstance(rows, list)  # must not crash
+        assert rows[0]["dependency"] == "requests"
+        assert rows[0]["version"] == "==2.31.0"
+        assert rows[0]["sourceEndpoint"] == "http://x/requirements.txt"
+        assert rows[0]["evidence"] == ["REQUIREMENTS_TXT"]
+
+
+class TestPoetryLock:
+
+    def test_toml_lock_packages_are_extracted(self, fresh_service, mocker, result_file, lock):
+        content = (
+            '[[package]]\n'
+            'name = "requests"\n'
+            'version = "2.31.0"\n'
+            'description = "HTTP library"\n'
+            '\n'
+            '[[package]]\n'
+            'name = "urllib3"\n'
+            'version = "2.0.7"\n'
+        )
+        _run(
+            fresh_service,
+            mocker,
+            "https://example.test/poetry.lock",
+            content,
+            result_file,
+            lock,
+        )
+
+        rows = read_results(result_file)
+        versions = dep_map(rows)
+        assert versions == {"requests": "2.31.0", "urllib3": "2.0.7"}
+        assert all(row["evidence"] == ["POETRY_LOCK"] for row in rows)
+        assert all(
+            row["sourceEndpoint"] == "https://example.test/poetry.lock"
+            for row in rows
+        )
 
     def test_windows_crlf_line_endings(self, fresh_service, mocker, result_file, lock):
         _run(fresh_service, mocker, "http://x/requirements.txt",

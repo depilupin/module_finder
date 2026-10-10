@@ -179,9 +179,12 @@ class JavaParserService(BaseService):
                     ver = version.text if version is not None else ""
                     if pkg not in seen:
                         seen.add(pkg)
-                        buffer.append(json.dumps({"type": "java_package", "filename": url, "dependency": pkg, "version": ver}) + "\n")
-        except Exception:
-            pass
+                        buffer.append(json.dumps({
+                            "type": "java_package", "filename": url, "sourceEndpoint": url,
+                            "dependency": pkg, "version": ver, "evidence": ["POM_XML"],
+                        }) + "\n")
+        except ET.ParseError as e:
+            raise ValueError(f"Invalid Maven POM XML from {url}: {e}") from e
                         
         if buffer and file_lock:
             with file_lock:
@@ -201,7 +204,10 @@ class JavaParserService(BaseService):
             ver = ver if ver else ""
             if pkg not in seen:
                 seen.add(pkg)
-                buffer.append(json.dumps({"type": "java_package", "filename": url, "dependency": pkg, "version": ver}) + "\n")
+                buffer.append(json.dumps({
+                    "type": "java_package", "filename": url, "sourceEndpoint": url,
+                    "dependency": pkg, "version": ver, "evidence": ["GRADLE_BUILD"],
+                }) + "\n")
 
         if buffer and file_lock:
             with file_lock:

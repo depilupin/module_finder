@@ -11,6 +11,85 @@ from src.backend.core.ipc_pool import IPCPool
 from utils.fetcher import in_memory_fetch
 from utils.logger import get_logger
 
+
+def _package_name_and_version(raw_requirement: str):
+    """Normalize pip/conda requirement strings while preserving extras stripping."""
+    if not raw_requirement:
+        return None
+
+    text = raw_requirement.strip().strip('"\'')
+    if not text or text.startswith('#'):
+        return None
+
+    # Remove inline comments from env YAML lines like "requests==2.0 # comment".
+    text = text.split(' #', 1)[0].strip()
+    if not text:
+        return None
+
+    # Skip runtime-only and pip section markers.
+    lowered = text.lower()
+    if lowered in {'pip', 'python', 'setuptools', 'wheel'} or lowered.startswith('python='):
+        return None
+
+    # Conda channel prefixes like conda-forge::requests>=2.0.
+    if '::' in text and not text.startswith(('git+', 'http://', 'https://')):
+        text = text.split('::', 1)[1].strip()
+
+    if not text:
+        return None
+
+    if lowered.startswith('pip:') or lowered.startswith('pip '):
+        return None
+
+    # Remove environment markers, which are not relevant to package identity.
+    text = text.split(';', 1)[0].strip()
+    if not text:
+        return None
+
+    # Strip a trailing YAML/inline dict marker such as "name: {version = ...}".
+    text = text.rstrip(',')
+    if text.startswith('{') and text.endswith('}'):
+        return None
+
+    match = re.match(r'^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(.*)$', text)
+    if not match:
+        return None
+
+    pkg = match.group(1)
+    suffix = match.group(2).strip()
+    if not pkg or pkg.lower() in DISALLOWED_PYTHON_PKG_NAMES:
+        return None
+    if pkg.lower() in {'python', 'pip', 'setuptools', 'wheel'}:
+        return None
+
+    version = ''
+    if suffix:
+        version_match = re.match(r'^(==|>=|<=|~=|!=|===|<|>)\s*([^\s,]+)', suffix)
+        if version_match:
+            version = version_match.group(0).strip()
+        elif re.match(r'^[^A-Za-z0-9_.-]', suffix):
+            version = suffix.strip()
+        else:
+            version = suffix.strip()
+
+    return pkg, version
+
+
+def _append_dependency_record(buffer, seen, url, pkg, version, evidence):
+    if not pkg or pkg.lower() in DISALLOWED_PYTHON_PKG_NAMES:
+        return
+    if pkg in seen:
+        return
+    seen.add(pkg)
+    buffer.append(json.dumps({
+        "type": "python_package",
+        "filename": url,
+        "sourceEndpoint": url,
+        "dependency": pkg,
+        "version": version or "",
+        "evidence": [evidence],
+    }) + "\n")
+
 log = get_logger()
 
 try:
@@ -63,7 +142,11 @@ class PythonParserService(BaseService):
             self._parse_pipfile(url, result_file, file_lock)
         elif url.endswith("Pipfile.lock"):
             self._parse_pipfile_lock(url, result_file, file_lock)
-            
+        elif url.endswith("poetry.lock"):
+            self._parse_poetry_lock(url, result_file, file_lock)
+        elif url.endswith("environment.yml") or url.endswith("environment.yaml"):
+            self._parse_conda_environment(url, result_file, file_lock)
+
         return {"success": True}
 
     def _parse_python_ast(self, url, result_file, file_lock):
@@ -147,7 +230,7 @@ class PythonParserService(BaseService):
     def _parse_requirements(self, url, result_file, file_lock):
         data = in_memory_fetch(url, as_json=False, silent=True)
         if not data or is_html_or_xml(data): return
-        
+
         seen = set()
         buffer = []
         for line in data.splitlines():
@@ -156,28 +239,15 @@ class PythonParserService(BaseService):
             # Skip HTML tags, comments, closing tags
             if line.startswith("<") or "</" in line or line.endswith("/>") or line.endswith(">"):
                 continue
-            # Strip extras if present: package[extra1,extra2] -> package
-            line_no_extras = re.sub(r'\[[^\]]*\]', '', line)
-            
-            # Pip package lines: package followed optionally by valid pip version operator (==, >=, <=, ~=, !=, <, >, ===)
-            # Crucial: reject bare '=' (HTML attribute syntax: attr="value")
-            match = re.match(r'^([a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?)\s*((?:==|>=|<=|~=|!=|<|>|===)\s*[^;\s]+)?(?:\s*;.*)?$', line_no_extras)
-            if match:
-                pkg, ver = match.groups()
-                if pkg.lower() in DISALLOWED_PYTHON_PKG_NAMES:
-                    continue
-                # Also check that version doesn't start with quotes (HTML attribute value)
-                if ver and (ver.startswith('="') or ver.startswith("='")):
-                    continue
-                if pkg not in seen:
-                    seen.add(pkg)
-                    buffer.append(json.dumps({"type": "python_package", "filename": url, "dependency": pkg, "version": ver.strip() if ver else ""}) + "\n")
-            elif re.match(r'^[a-zA-Z0-9](?:[a-zA-Z0-9_.-]*[a-zA-Z0-9])?$', line_no_extras):
-                pkg = line_no_extras.strip()
-                if pkg.lower() not in DISALLOWED_PYTHON_PKG_NAMES and pkg not in seen:
-                    seen.add(pkg)
-                    buffer.append(json.dumps({"type": "python_package", "filename": url, "dependency": pkg, "version": ""}) + "\n")
-                        
+
+            parsed = _package_name_and_version(line)
+            if not parsed:
+                continue
+            pkg, version = parsed
+            if pkg.lower() in DISALLOWED_PYTHON_PKG_NAMES:
+                continue
+            _append_dependency_record(buffer, seen, url, pkg, version, "REQUIREMENTS_TXT")
+
         if buffer and file_lock:
             with file_lock:
                 with open(result_file, "a") as f:
@@ -198,9 +268,7 @@ class PythonParserService(BaseService):
                     match = re.match(r'^([a-zA-Z0-9_\-]+)([=<>~!].*)?$', dep)
                     if match:
                         pkg, ver = match.groups()
-                        if pkg not in seen:
-                            seen.add(pkg)
-                            buffer.append(json.dumps({"type": "python_package", "filename": url, "dependency": pkg, "version": ver if ver else ""}) + "\n")
+                        _append_dependency_record(buffer, seen, url, pkg, ver or "", "PYPROJECT_TOML")
             except Exception:
                 pass
         else:
@@ -227,9 +295,7 @@ class PythonParserService(BaseService):
                     match = re.search(r'[\'"]([a-zA-Z0-9_\-]+)([=<>~!\s][^\'"]*)?[\'"]', stripped)
                     if match:
                         pkg, ver = match.groups()
-                        if pkg not in seen:
-                            seen.add(pkg)
-                            buffer.append(json.dumps({"type": "python_package", "filename": url, "dependency": pkg, "version": ver.strip() if ver else ""}) + "\n")
+                        _append_dependency_record(buffer, seen, url, pkg, ver.strip() if ver else "", "PYPROJECT_TOML")
 
         if buffer and file_lock:
             with file_lock:
@@ -258,8 +324,7 @@ class PythonParserService(BaseService):
                 if ver_raw.startswith("{"):
                     ver_raw = ""
                 if pkg and pkg not in seen:
-                    seen.add(pkg)
-                    buffer.append(json.dumps({"type": "python_package", "filename": url, "dependency": pkg, "version": ver_raw}) + "\n")
+                    _append_dependency_record(buffer, seen, url, pkg, ver_raw, "PIPFILE")
 
         if buffer and file_lock:
             with file_lock:
@@ -279,7 +344,76 @@ class PythonParserService(BaseService):
                     ver = info.get("version", "") if isinstance(info, dict) else ""
                     if pkg not in seen:
                         seen.add(pkg)
-                        buffer.append(json.dumps({"type": "python_package", "filename": url, "dependency": pkg, "version": ver}) + "\n")
+                        buffer.append(json.dumps({
+                            "type": "python_package", "filename": url, "sourceEndpoint": url,
+                            "dependency": pkg, "version": ver, "evidence": ["PIPFILE_LOCK"],
+                        }) + "\n")
+
+        if buffer and file_lock:
+            with file_lock:
+                with open(result_file, "a") as f:
+                    f.writelines(buffer)
+
+    def _parse_poetry_lock(self, url, result_file, file_lock):
+        data = in_memory_fetch(url, as_json=False, silent=True)
+        if not data or is_html_or_xml(data):
+            return
+
+        buffer = []
+        seen = set()
+        if tomllib:
+            try:
+                parsed = tomllib.loads(data)
+            except tomllib.TOMLDecodeError as e:
+                log.warning(f"Invalid Poetry lock TOML in {url}: {e}")
+                return
+            package_data = parsed.get("package", [])
+            for entry in package_data:
+                if not isinstance(entry, dict):
+                    continue
+                pkg = entry.get("name")
+                version = entry.get("version", "")
+                if pkg:
+                    _append_dependency_record(
+                        buffer, seen, url, str(pkg), str(version), "POETRY_LOCK"
+                    )
+        else:
+            raise RuntimeError("Parsing poetry.lock requires Python tomllib support")
+
+        if buffer and file_lock:
+            with file_lock:
+                with open(result_file, "a") as f:
+                    f.writelines(buffer)
+
+    def _parse_conda_environment(self, url, result_file, file_lock):
+        data = in_memory_fetch(url, as_json=False, silent=True)
+        if not data or is_html_or_xml(data):
+            return
+
+        buffer = []
+        seen = set()
+        in_dependencies = False
+        for line in data.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith('#'):
+                continue
+            if stripped.startswith('dependencies:'):
+                in_dependencies = True
+                continue
+            if in_dependencies and stripped.startswith('-'):
+                dep = stripped[1:].strip()
+                parsed = _package_name_and_version(dep)
+                if parsed:
+                    pkg, version = parsed
+                    _append_dependency_record(buffer, seen, url, pkg, version, "ENVIRONMENT_YML")
+                continue
+            if in_dependencies and re.match(r'^[A-Za-z0-9_.-]+\s*:\s*', stripped):
+                key = stripped.split(':', 1)[0].strip()
+                if key == 'pip':
+                    in_dependencies = True
+                    continue
+            if in_dependencies and stripped.startswith('channels:'):
+                in_dependencies = False
 
         if buffer and file_lock:
             with file_lock:

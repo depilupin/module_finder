@@ -50,7 +50,8 @@ def display_report_table(stats):
 
         category_names = {
             "js_files": "JavaScript AST Imports", 
-            "js_map_files": "JS Source Map Dependencies", 
+            "js_map_files": "JS Source Map Dependencies",
+            "har_files": "HAR Capture Imports",
             "package_json_files": "package.json Manifests",
             "package_lock_files": "package-lock.json Manifests", 
             "source_files": "HTML/Inline JS Script Imports",
@@ -91,7 +92,11 @@ def display_report_table(stats):
                 unique_deps = len(unique_set)
                 pub = sum(1 for item in val if item.get("isPublic", True))
                 priv = len(val) - pub
-                crit_high = sum(1 for item in val if item.get("confusionRisk") in ("UNCLAIMED_PUBLIC", "SCOPED_PRIVATE_UNCLAIMED_ORG"))
+                crit_high = sum(
+                    1 for item in val
+                    if item.get("riskTier") in ("HIGH", "CRITICAL")
+                    or item.get("confusionRisk") in ("UNCLAIMED_PUBLIC", "SCOPED_PRIVATE_UNCLAIMED_ORG", "SCOPED_PRIVATE_CLAIMED_ORG")
+                )
                 vuln_count = sum(len(item.get("vulnerabilities", [])) for item in val)
 
                 total_public += pub
@@ -101,8 +106,8 @@ def display_report_table(stats):
 
                 # Collect high risk items for dedicated alert cards
                 for item in val:
-                    risk = item.get("confusionRisk")
-                    if risk in ("UNCLAIMED_PUBLIC", "SCOPED_PRIVATE_UNCLAIMED_ORG"):
+                    risk = item.get("riskTier") or item.get("confusionRisk")
+                    if risk in ("HIGH", "CRITICAL", "UNCLAIMED_PUBLIC", "SCOPED_PRIVATE_UNCLAIMED_ORG", "SCOPED_PRIVATE_CLAIMED_ORG"):
                         hijack_risks.append(item)
                     for v in item.get("vulnerabilities", []):
                         vuln_items.append((item, v))
@@ -163,7 +168,7 @@ def display_report_table(stats):
 
             seen_risks = set()
             for item in hijack_risks:
-                pkg = item.get("dependency", "")
+                pkg = item.get("normalizedDependency") or item.get("dependency", "")
                 if pkg in seen_risks:
                     continue
                 seen_risks.add(pkg)

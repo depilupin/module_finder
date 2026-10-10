@@ -2,12 +2,18 @@ import re
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+import os
 from utils.logger import get_logger
 from utils.color import highlight
 from utils.net_guard import net_guard
-import json
-
+from src.backend.core.failure_tracker import record_active_download
 log = get_logger()
+
+def _request_verify() -> bool:
+    """Return true unless the operator explicitly opts out via env override."""
+    value = os.environ.get("MODULE_FINDER_TLS_VERIFY", "true").strip().lower()
+    return value not in {"0", "false", "no", "off", "disable", "disabled"}
+
 
 # Shared module-level session with retry adapter for all backend parsers
 session = requests.Session()
@@ -25,8 +31,11 @@ def in_memory_fetch(url: str, timeout: int = 30, silent: bool = False, as_json: 
         try:
             with open(url, "r", encoding="utf-8") as f:
                 content = f.read()
-                return json.loads(content) if as_json else content
+                result = json.loads(content) if as_json else content
+                record_active_download(url, status=None)
+                return result
         except Exception as e:
+            record_active_download(url, error=e)
             if not silent: log.error(f"Failed to read local file '{highlight(url)}': {e}")
             return None
 
@@ -34,13 +43,39 @@ def in_memory_fetch(url: str, timeout: int = 30, silent: bool = False, as_json: 
         # Block here if the internet is currently down; resumes automatically
         # when connectivity is restored — no data is lost or skipped.
         net_guard.wait_for_connection()
-        response = session.get(url, timeout=timeout, verify=False)
+        response = session.get(url, timeout=timeout, verify=_request_verify())
         response.raise_for_status()
-        return response.json() if as_json else response.text
-    except requests.exceptions.JSONDecodeError:
+        retries = getattr(getattr(response, "raw", None), "retries", None)
+        retry_count = len(getattr(retries, "history", ()) or ())
+        try:
+            result = response.json() if as_json else response.text
+        except requests.exceptions.JSONDecodeError as e:
+            record_active_download(
+                url, status=response.status_code, error=f"Invalid JSON: {e}",
+                retry_count=retry_count,
+            )
+            if not silent: log.error(f"Invalid JSON in '{highlight(url)}'")
+            return None
+        record_active_download(
+            url, status=response.status_code, retry_count=retry_count
+        )
+        return result
+    except requests.exceptions.JSONDecodeError as e:
+        response = getattr(e, "response", None)
+        record_active_download(
+            url, status=getattr(response, "status_code", None),
+            error=f"Invalid JSON: {e}",
+        )
         if not silent: log.error(f"Invalid JSON in '{highlight(url)}'")
         return None
     except Exception as e:
+        response = getattr(e, "response", None)
+        retries = getattr(getattr(response, "raw", None), "retries", None)
+        retry_count = len(getattr(retries, "history", ()) or ())
+        record_active_download(
+            url, status=getattr(response, "status_code", None),
+            error=e, retry_count=retry_count,
+        )
         if not silent: log.warning(f"Failed to fetch '{highlight(url)}': {e}")
         return None
 
@@ -64,16 +99,20 @@ def registry_check(url: str, method: str = "HEAD", timeout: int = 10):
     """
     net_guard.wait_for_connection()
     try:
-        resp = _registry_session.request(method, url, timeout=timeout,
-                                         verify=False, allow_redirects=True)
+        resp = _registry_session.request(
+            method,
+            url,
+            timeout=timeout,
+            verify=_request_verify(),
+            allow_redirects=True,
+        )
         if resp.status_code == 200:
             return True
         if resp.status_code == 404:
             return False
-        if resp.status_code in (429, 503):
-            return None  # signal caller to back off and retry
-        # Any other 4xx/5xx — treat as "not public"
-        return False
+        # Only a definitive not-found response establishes that a package is
+        # absent. Rate limits, authorization failures, and server errors are
+        # inconclusive and must not be classified as private/unclaimed.
+        return None
     except Exception:
         return None
-

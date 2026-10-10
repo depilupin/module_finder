@@ -147,7 +147,10 @@ class WordpressParserService(BaseService):
         raw_ver = ver_match.group(1) if ver_match else ""
         ver = self._sanitize_version(raw_ver)
         
-        line = json.dumps({"type": "wp_plugin", "filename": url, "dependency": slug, "version": ver}) + "\n"
+        line = json.dumps({
+            "type": "wp_plugin", "filename": url, "sourceEndpoint": url,
+            "dependency": slug, "version": ver, "evidence": ["WORDPRESS_PLUGIN_README"],
+        }) + "\n"
         if file_lock:
             with file_lock:
                 with open(result_file, "a") as f:
@@ -163,7 +166,10 @@ class WordpressParserService(BaseService):
         raw_ver = ver_match.group(1) if ver_match else ""
         ver = self._sanitize_version(raw_ver)
         
-        line = json.dumps({"type": "wp_theme", "filename": url, "dependency": slug, "version": ver}) + "\n"
+        line = json.dumps({
+            "type": "wp_theme", "filename": url, "sourceEndpoint": url,
+            "dependency": slug, "version": ver, "evidence": ["WORDPRESS_THEME_STYLESHEET"],
+        }) + "\n"
         if file_lock:
             with file_lock:
                 with open(result_file, "a") as f:

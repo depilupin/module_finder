@@ -18,7 +18,12 @@ Spawning interpreters per file is eliminated through pre-warmed daemon pools:
 - Hot pools are initialized at startup (`NodePool` for Meriyah, `IPCPool` for LibCST, PHP-Parser, and JavaParser).
 - **Chaos Shield**: If a daemon terminates unexpectedly (SIGKILL, segfault, or syntax panic), the pool automatically discards the dead process and spawns a fresh replacement without leaking resources or halting the scan.
 
-### 3. Phase 5: Supply Chain & Registry Enrichment Engine
+### 3. Evidence and Failure Tracking
+- Dependency records retain evidence about how a package was discovered, such as `IMPORT`, `DYNAMIC_IMPORT`, `REQUIRE`, `NODE_MODULES`, `SOURCE_MAP`, or manifest-specific evidence.
+- `sourceEndpoint` identifies the endpoint that produced an observation. `sourceEndpoints` retains all observed endpoints when duplicate package records are merged.
+- Download and parse failures are recorded separately in `failures.jsonl`, including URL, HTTP status when available, error, retry count, and download/parse status.
+
+### 4. Phase 5: Supply Chain & Registry Enrichment Engine
 After AST extraction completes, Module Finder executes an automated deduplication and enrichment phase:
 - **Deduplication**: Aggregates tens of thousands of raw import statements down to unique `(ecosystem, package, version)` tuples.
 - **Zero-Cost Standard Library Pre-Filtering**: 40 Node.js core modules (`fs`, `path`, `http`, `crypto`, etc.), Python stdlib modules (`sys.stdlib_module_names`), and Java standard libraries (`java.*`, `javax.*`) resolve locally to `STDLIB_OR_LOCAL` with **0 network calls**.
@@ -31,12 +36,14 @@ After AST extraction completes, Module Finder executes an automated deduplicatio
   - `STDLIB_OR_LOCAL` (**INFO**): Built-in runtime modules or local relative source files.
 - **OSV.dev Open Vulnerability Correlation (1.D)**:
   - Batch queries `POST https://api.osv.dev/v1/querybatch` for public versioned packages to correlate known CVEs and GHSAs.
-  - **Zero Leakage of Private Packages**: Unclaimed and internal private packages are strictly omitted from OSV queries to prevent leaking internal package names.
+  - OSV lookups use concrete package versions only. Dependency constraints and ranges (for example `^1.2.3`, `>=1.2.3`, or `1.2.x`) are not treated as installed versions and are not queried.
+  - Entries classified as non-public are omitted from OSV queries. If registry verification remains inconclusive after retries, the current resolver defaults to public, so an unresolved private package may still be submitted; this is not a strict zero-leakage guarantee.
 - **Multi-Tier Rate Limiting & 7-Day Persistent Cache**:
   - Per-registry token-bucket rate limits (npm: 50/s, PyPI: 20/s, Packagist: 20/s, Maven: 10/s).
-  - Atomic JSON disk cache (`.cache/registry_cache.json`) with thread safety and configurable 7-day TTL.
+  - Atomic JSON disk cache (`.cache/registry_cache.json`) with thread safety and configurable 7-day TTL. Registry lookup results and OSV vulnerability results are persisted.
+  - Registry HTTP 200 confirms that a package exists and 404 confirms it is absent. Other HTTP statuses and network failures are inconclusive and retried; after retries are exhausted, the resolver conservatively defaults to public rather than declaring a package unclaimed.
 
-### 4. 6-Point Quality & False-Positive Elimination Shields
+### 5. 6-Point Quality & False-Positive Elimination Shields
 Eliminates junk dependencies and noise commonly found in client-side bundles:
 1. **HTML Error / SPA Catch-All Rejection**: `is_html_or_xml()` drops HTML 404/SPA pages returned for `/requirements.txt`, `/pom.xml`, or manifests. Enforces strict PEP 508 operators (`==`, `>=`, `<=`, `~=`, `!=`, `<`, `>`) and rejects HTML attributes (`href="https://..."`, `rel="stylesheet"`, `class="..."`, `d="M3.75..."`, `<!-- ... -->`).
 2. **Client-Side Template Blacklist**: Filters `.tpl`, `.hbs`, `.handlebars`, `.mustache`, `.ejs`, `.pug`, `.tmpl` files compiled inside frontend bundles (e.g. SuiteCommerce `shopping-templates.js`).
@@ -45,7 +52,7 @@ Eliminates junk dependencies and noise commonly found in client-side bundles:
 5. **License Comment Sanitizer**: Filters license banner noise (e.g. Font Awesome `Free 6.7.2` $\rightarrow$ `@fortawesome/fontawesome-free`), strips trailing hyphens (`nr-loader-full-`), and validates strict semver.
 6. **Executable Script Isolation**: Restricts HTML script extraction strictly to JavaScript MIME types, explicitly skipping `__NEXT_DATA__`, `__NUXT_DATA__`, `application/json`, and tutorial blog posts.
 
-### 5. Resilient 3-Stage NetGuard Cascade
+### 6. Resilient 3-Stage NetGuard Cascade
 Replaces fragile ICMP ping and single-port probes with a 3-tier cascade:
 1. `1.1.1.1:443` (Cloudflare HTTPS)
 2. `cloudflare.com:443` (Local OS DNS proxy for corporate VPNs)
@@ -59,7 +66,7 @@ Automatically pauses HTTP fetchers when connectivity drops and resumes seamlessl
 | Language / Target | Daemon Parser | Manifests & File Types Supported | Supply Chain Intelligence |
 | :--- | :--- | :--- | :--- |
 | **JavaScript / Node** | Meriyah ES6 parser (Node.js) | `package.json`, `package-lock.json`, `.js` (ESM/CJS), `.js.map`, inline scripts | npm Registry + Org Scope Check + OSV.dev |
-| **Python** | LibCST concrete tree parser (Python) | `requirements.txt`, `pyproject.toml`, `Pipfile`, `Pipfile.lock`, `.py` | PyPI API + Canonical Mapping + OSV.dev |
+| **Python** | LibCST concrete tree parser (Python) | `.py`, `requirements.txt` (including extras), `pyproject.toml`, `Pipfile`, `Pipfile.lock`, `poetry.lock`, `environment.yml` / `environment.yaml` | PyPI API + Canonical Mapping + OSV.dev |
 | **PHP** | `nikic/php-parser` daemon (PHP) | `composer.json`, `composer.lock`, `.php` (namespaces, `use`, `require`) | Packagist API + Vendor Search + OSV.dev |
 | **Java** | `javaparser` engine daemon (Java) | `pom.xml` (Maven), `build.gradle`, `build.gradle.kts`, `.java` | Maven Central Solr (`fc:`) + OSV.dev |
 | **WordPress** | Core & Regex Routing | `wp-includes/version.php` (Core), plugin `readme.txt`, theme `style.css` | SVN Version Sanitizer + WP Plugin Directory |
@@ -123,6 +130,11 @@ When using Mode 2 (Alive Subdomains), Mode 3 (Target URLs), or Mode 4 (Domain Li
 2. The file is mounted at `/app/output/domains.txt`.
 3. Enter `/app/output/domains.txt` at the CLI prompt.
 
+The `/app/output` volume keeps scan artifacts on the host, including
+`scan_result.json`, `scan_result.jsonl`, `private.txt`, `public_packages.json`,
+and `failures.jsonl`. Mount `/app/.cache` as well to retain registry cache data
+between container runs.
+
 ---
 
 ## 📑 Output Formats
@@ -141,24 +153,51 @@ When using Mode 2 (Alive Subdomains), Mode 3 (Target URLs), or Mode 4 (Domain Li
 ```
 
 ### 2. JSON Export (`scan_result.json`)
-Every dependency record includes supply chain classification and correlated vulnerabilities:
+Every dependency record includes supply chain classification, triage scoring, and correlated vulnerabilities:
 ```json
 {
   "dependency": "billing-internal-sdk",
+  "normalizedDependency": "billing-internal-sdk",
   "version": "1.0.0",
   "type": "js",
   "filename": "https://example.com/assets/app.js",
+  "sourceEndpoint": "https://example.com/assets/app.js",
+  "sourceEndpoints": ["https://example.com/assets/app.js"],
+  "evidence": ["IMPORT"],
   "isPublic": false,
   "confusionRisk": "UNCLAIMED_PUBLIC",
+  "classification": "UNCLAIMED_PUBLIC",
+  "riskTier": "HIGH",
+  "riskScore": 75,
+  "riskReason": "package exists publicly but ownership does not match expected private scope",
+  "riskSummary": "UNCLAIMED_PUBLIC (HIGH): package exists publicly but ownership does not match expected private scope",
   "vulnerabilities": []
 }
 ```
+`evidence` records how the dependency was observed (for example `IMPORT`,
+`DYNAMIC_IMPORT`, `REQUIRE`, `NODE_MODULES`, or `SOURCE_MAP`). `sourceEndpoint`
+identifies the exact URL or file endpoint that produced the observation;
+`sourceEndpoints` retains all endpoints when identical package hits are merged.
+Parser download or parse failures are written to `failures.jsonl` in the output
+directory with the URL, HTTP status when available, retry count, error, and
+download/parse statuses.
+Malformed Maven `pom.xml` files are reported as parse failures instead of being
+silently accepted as successfully parsed.
+
+Python manifest discovery covers Poetry lock files and Conda environment YAML
+files in addition to `requirements.txt`, `pyproject.toml`, and Pipfile formats.
+Requirement extras such as `requests[security]` are reported under the base
+package name (`requests`).
+Vulnerability correlation requires a concrete version: exact versions are
+queried, while manifest version ranges and wildcards are skipped because they
+do not identify a specific installed version.
 
 ---
 
 ## 🧪 Testing & Verification
 
-We maintain a suite of **211+ tests** covering unit parsers, concurrency locks, IPC chaos, NetGuard resilience, Dependency Confusion triage, and OSV correlation:
+The suite covers unit parsers, manifest formats, concurrency, IPC recovery,
+failure tracking, NetGuard resilience, registry triage, and OSV correlation:
 
 ```bash
 # Run offline unit and service tests
@@ -170,7 +209,7 @@ uv run pytest tests/integration/test_pipeline_integration.py -v
 # Run brutal chaos, daemon fuzzing, and process leak tests
 uv run pytest tests/integration/test_brutal.py -v
 
-# Run full test suite
+# Run the full suite (includes environment-dependent integration tests)
 uv run pytest tests/ -v
 ```
 

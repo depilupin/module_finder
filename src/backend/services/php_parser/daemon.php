@@ -45,11 +45,19 @@ class DependencyVisitor extends NodeVisitorAbstract {
     }
 
     private function addDependency($type, $dependency, $version = "") {
+        $evidence = "PHP_IMPORT";
+        if ($type === "php_local_file") {
+            $evidence = "PHP_INCLUDE";
+        } elseif ($type === "wp_core") {
+            $evidence = "WORDPRESS_CORE_VERSION";
+        }
         $this->dependencies[] = [
             "type" => $type,
             "filename" => $this->filename,
+            "sourceEndpoint" => $this->filename,
             "dependency" => $dependency,
-            "version" => $version
+            "version" => $version,
+            "evidence" => [$evidence]
         ];
     }
 }

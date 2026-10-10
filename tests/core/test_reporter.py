@@ -80,7 +80,7 @@ class TestBucketing:
         generate_report(str(tmp_path), str(rf))
         data = _read_report(tmp_path)
         expected_keys = {
-            "js_files", "js_map_files", "package_json_files", "package_lock_files",
+            "js_files", "js_map_files", "har_files", "package_json_files", "package_lock_files",
             "source_files", "php_packages", "python_packages", "java_packages",
             "wp_core", "wp_plugins", "wp_themes",
         }
@@ -212,3 +212,110 @@ class TestIsPublicField:
         assert data["php_packages"][0]["isPublic"] is False
         assert data["wp_plugins"][0]["isPublic"] is True
 
+
+class TestPackageNormalization:
+
+    def test_scoped_package_names_preserved_and_deduplicated(self, tmp_path):
+        entries = [
+            {"type": "js", "filename": "a.js", "dependency": "@babel/core", "version": "7.23.0", "isPublic": True},
+            {"type": "js", "filename": "b.js", "dependency": "@babel/core", "version": "7.23.0", "isPublic": True},
+            {"type": "js", "filename": "c.js", "dependency": "@acme/ui", "version": "1.2.3", "isPublic": False},
+        ]
+        rf = tmp_path / "results.jsonl"
+        _write_results(rf, entries)
+        generate_report(str(tmp_path), str(rf))
+
+        data = _read_report(tmp_path)
+        js_deps = [row["dependency"] for row in data["js_files"]]
+        assert "@babel/core" in js_deps
+        assert "@acme/ui" in js_deps
+        assert js_deps.count("@babel/core") == 1
+
+        private_path = tmp_path / "private.txt"
+        private_lines = private_path.read_text().strip().splitlines()
+        assert any("@acme/ui" in line for line in private_lines)
+
+
+class TestVersionMetadata:
+
+    def test_evidence_and_all_source_endpoints_survive_deduplication(self, tmp_path):
+        entries = [
+            {
+                "type": "js",
+                "filename": "https://assets.example/a.js",
+                "sourceEndpoint": "https://assets.example/a.js",
+                "dependency": "axios",
+                "version": "",
+                "evidence": ["IMPORT"],
+                "isPublic": True,
+            },
+            {
+                "type": "js",
+                "filename": "https://assets.example/b.js",
+                "sourceEndpoint": "https://assets.example/b.js",
+                "dependency": "axios",
+                "version": "",
+                "evidence": ["DYNAMIC_IMPORT"],
+                "isPublic": True,
+            },
+        ]
+        rf = tmp_path / "results.jsonl"
+        _write_results(rf, entries)
+
+        generate_report(str(tmp_path), str(rf))
+        data = _read_report(tmp_path)
+
+        row = data["js_files"][0]
+        assert {"IMPORT", "DYNAMIC_IMPORT"}.issubset(row["evidence"])
+        assert row["sourceEndpoints"] == [
+            "https://assets.example/a.js",
+            "https://assets.example/b.js",
+        ]
+
+        public_rows = json.loads((tmp_path / "public_packages.json").read_text())
+        public_row = next(row for row in public_rows if row["package"] == "axios")
+        assert set(public_row["sourceEndpoints"]) == {
+            "https://assets.example/a.js",
+            "https://assets.example/b.js",
+        }
+
+    def test_version_source_and_confidence_are_preserved(self, tmp_path):
+        entries = [{
+            "type": "js",
+            "filename": "bundle.js",
+            "dependency": "react",
+            "version": "18.2.0",
+            "versionSource": "runtime",
+            "confidence": 0.92,
+            "isPublic": True,
+        }]
+        rf = tmp_path / "results.jsonl"
+        _write_results(rf, entries)
+
+        generate_report(str(tmp_path), str(rf))
+        data = _read_report(tmp_path)
+
+        assert data["js_files"][0]["versionSource"] == "runtime"
+        assert data["js_files"][0]["confidence"] == 0.92
+
+    def test_risk_score_and_reason_are_added_when_missing(self, tmp_path):
+        entries = [{
+            "type": "js",
+            "filename": "bundle.js",
+            "dependency": "@internal/ui",
+            "version": "1.0.0",
+            "confusionRisk": "SCOPED_PRIVATE_UNCLAIMED_ORG",
+            "classification": "SCOPED_PRIVATE_UNCLAIMED_ORG",
+            "isPublic": False,
+        }]
+        rf = tmp_path / "results.jsonl"
+        _write_results(rf, entries)
+
+        generate_report(str(tmp_path), str(rf))
+        data = _read_report(tmp_path)
+
+        assert data["js_files"][0]["riskScore"] == 90
+        assert "high confusion risk" in data["js_files"][0]["riskReason"].lower()
+
+        public_rows = json.loads((tmp_path / "public_packages.json").read_text())
+        assert public_rows == []

@@ -10,18 +10,22 @@ log = get_logger()
 # Standard Manifests & WordPress Wordlist
 CHECK_PATHS = [
     "package.json", "package-lock.json",
-    "composer.json", "composer.lock",               # PHP
-    "requirements.txt", "Pipfile", "Pipfile.lock", "pyproject.toml", # Python
-    "Gemfile", "Gemfile.lock",                      # Ruby
-    "pom.xml", "build.gradle", "build.gradle.kts",  # Java
-    "wp-includes/version.php",                      # WordPress core
+    "composer.json", "composer.lock",
+    "requirements.txt", "Pipfile", "Pipfile.lock", "pyproject.toml", "poetry.lock",
+    "environment.yml", "environment.yaml",
+    "Gemfile", "Gemfile.lock",
+    "pom.xml", "build.gradle", "build.gradle.kts",
+    "robots.txt", "sitemap.xml", "security.txt", ".well-known/security.txt",
+    "wp-includes/version.php",
     "wp-content/plugins/akismet/readme.txt",
     "wp-content/plugins/contact-form-7/readme.txt",
     "wp-content/plugins/woocommerce/readme.txt",
     "wp-content/plugins/wordpress-seo/readme.txt",
     "wp-content/plugins/elementor/readme.txt",
     "wp-content/themes/twentytwentythree/style.css",
-    "wp-content/themes/twentytwentytwo/style.css"
+    "wp-content/themes/twentytwentytwo/style.css",
+    "main.js", "main.mjs", "main.cjs", "app.js", "app.mjs", "app.cjs",
+    "runtime.js", "vendor.js", "bundle.js", "chunk.js"
 ]
 
 def find_root_files(alive_file, paths_file, config):
@@ -119,4 +123,3 @@ def find_root_files(alive_file, paths_file, config):
 
     if not aborted:
         log.info(f"Checking Root Files... (Found: {found}) - Done!")
-

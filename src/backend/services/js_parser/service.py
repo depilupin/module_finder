@@ -11,7 +11,8 @@ from src.backend.services.js_parser.parsers.file_parser import script_stripper_b
 from src.backend.services.js_parser.parsers.json_map_parser import (
     extract_dependencies_from_package_json,
     extract_dependencies_from_package_lock_json,
-    extract_dependencies_from_js_map
+    extract_dependencies_from_js_map,
+    extract_dependencies_from_har,
 )
 from utils.fetcher import in_memory_fetch   # BUG-06/07 FIX: use shared session & net_guard hook
 from utils.color import error
@@ -62,6 +63,8 @@ class JSParserService(BaseService):
                 extract_dependencies_from_package_json(url, result_file, None, file_lock, self.network_timeout)
             elif file_type == "map":
                 extract_dependencies_from_js_map(url, result_file, None, file_lock, self.network_timeout)
+            elif file_type == "har":
+                extract_dependencies_from_har(url, result_file, None, file_lock, self.network_timeout)
             elif file_type == "js":
                 self.js_parse_pipeline(result_file, url, file_lock, dynamic_tasks_queue)
             elif file_type == "src":
