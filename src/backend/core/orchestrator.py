@@ -5,6 +5,7 @@ import concurrent.futures
 import time
 from src.backend.core.registry import ServiceRegistry
 from src.backend.core.failure_tracker import FailureTracker
+from src.backend.core.reporter import initialize_private_jsonl
 from src.backend.services.recon.checker import find_root_files
 from utils.patterns import (
     is_js_file, is_package_json, is_package_lock_json, is_js_map, is_har_file,
@@ -36,6 +37,7 @@ def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, outp
     recon = ServiceRegistry.get_service("recon")()
     recon.initialize(config)
     failure_tracker = FailureTracker()
+    initialize_private_jsonl(output_dir)
 
     # Determine enabled services from config
     enabled = config.get("extractor", {}).get("enabled_services", ["js", "php", "python", "java", "wp"])

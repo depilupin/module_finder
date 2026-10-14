@@ -217,6 +217,8 @@ def display_report_table(stats):
             f"[bold green]✓ Deliverables Generated Successfully[/bold green]\n"
             f"[white]• Structured JSON Report :[/white] [underline cyan]{stats['path']}[/underline cyan]\n"
             f"[white]• Raw JSONL Stream       :[/white] [underline cyan]{os.path.join(os.path.dirname(stats['path']), 'scan_result.jsonl')}[/underline cyan]\n"
+            f"[white]• Private Findings       :[/white] [underline cyan]{stats['private_path']}[/underline cyan]\n"
+            f"[white]• Private Interim Stream :[/white] [underline cyan]{stats['private_jsonl_path']}[/underline cyan]\n"
             f"[white]• Recon Assets & Paths   :[/white] [underline cyan]{os.path.dirname(stats['path'])}/[/underline cyan]"
         )
         console.print(Panel(completion_text, title="[bold green]Scan Completed[/bold green]", border_style="green", expand=False))

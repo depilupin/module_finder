@@ -372,6 +372,19 @@ class RegistryResolver:
     MAX_WORKERS = 20
 
     def __init__(self, output_dir: str, config: dict):
+        self.output_dir = output_dir
+        self._private_output_lock = threading.Lock()
+        self._private_output_lines = set()
+        private_jsonl_path = os.path.join(output_dir, "private.jsonl")
+        os.makedirs(output_dir, exist_ok=True)
+        if not os.path.exists(private_jsonl_path):
+            with open(private_jsonl_path, "w", encoding="utf-8"):
+                pass
+        else:
+            with open(private_jsonl_path, "r", encoding="utf-8") as stream:
+                self._private_output_lines.update(
+                    line.rstrip("\n") for line in stream if line.strip()
+                )
         project_root = os.path.dirname(os.path.dirname(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         cache_dir = os.path.join(project_root, ".cache")
@@ -385,6 +398,14 @@ class RegistryResolver:
         }
         self._semaphore = threading.Semaphore(self.MAX_WORKERS)
         self.deep_search = config.get("enrichment", {}).get("deep_search", False)
+
+    def _persist_private_entries(self, entries):
+        from src.backend.core.reporter import append_private_jsonl
+
+        with self._private_output_lock:
+            append_private_jsonl(
+                self.output_dir, entries, seen_lines=self._private_output_lines
+            )
 
     def enrich(self, result_file: str, on_progress=None):
         """Read *result_file* (JSONL), resolve isPublic, triage confusion, correlate OSV, rewrite."""
@@ -411,6 +432,7 @@ class RegistryResolver:
         #    - to_lookup: need network verification
         resolved: dict[str, tuple[bool, str]] = {}
         to_lookup: list[tuple[str, str, str, str]] = []  # (registry, name, url, method)
+        entries_by_cache_key: dict[str, list[dict]] = {}
 
         seen_keys = set()
         for entry in entries:
@@ -438,6 +460,7 @@ class RegistryResolver:
                 continue
 
             cache_key = f"{registry}:{dep}"
+            entries_by_cache_key.setdefault(cache_key, []).append(entry)
             if cache_key in seen_keys:
                 continue
             seen_keys.add(cache_key)
@@ -482,6 +505,21 @@ class RegistryResolver:
 
             to_lookup.append((registry, dep, url, method))
 
+        known_private = []
+        for entry in entries:
+            entry_type = entry.get("type", "")
+            reg_info = TYPE_TO_REGISTRY.get(entry_type)
+            if reg_info is None:
+                continue
+            registry = reg_info[0]
+            dep = entry.get("dependency", "")
+            cache_key = f"{registry}:{dep}" if registry is not None else f"_:{dep}"
+            classification = resolved.get(cache_key)
+            if classification and classification[0] is False:
+                entry["isPublic"] = False
+                known_private.append(entry)
+        self._persist_private_entries(known_private)
+
         total_lookups = len(to_lookup)
         completed = 0
         on_progress(0, total_lookups)
@@ -524,6 +562,11 @@ class RegistryResolver:
 
                     with results_lock:
                         resolved[cache_key] = (is_pub, risk)
+                    if not is_pub:
+                        self._persist_private_entries([
+                            {**entry, "isPublic": False}
+                            for entry in entries_by_cache_key.get(cache_key, [])
+                        ])
                     self.cache.set(registry, dep, [is_pub, risk])
                     with results_lock:
                         nonlocal completed

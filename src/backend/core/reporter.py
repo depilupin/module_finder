@@ -131,9 +131,9 @@ def _collect_entries(result_file):
     return entries
 
 
-def _build_private_txt(entries):
+def _build_private_entries(entries):
     seen = set()
-    lines = []
+    private_entries = []
     for entry in entries:
         if not entry:
             continue
@@ -142,13 +142,47 @@ def _build_private_txt(entries):
         package_name = _normalise_package_name(entry.get("dependency"))
         if not _is_valid_lookup_name(package_name):
             continue
-        endpoint = _entry_endpoint(entry)
-        key = (endpoint, package_name)
-        if key in seen:
-            continue
-        seen.add(key)
-        lines.append(f"{endpoint} | {package_name}")
-    return lines
+        endpoints = _normalise_evidence(entry.get("sourceEndpoints"))
+        if not endpoints:
+            endpoints = [_entry_endpoint(entry)]
+        for endpoint in endpoints:
+            key = (endpoint, package_name)
+            if key in seen:
+                continue
+            seen.add(key)
+            private_entries.append({"endpoint": endpoint, "package": package_name})
+    return private_entries
+
+
+def initialize_private_jsonl(output_dir):
+    """Create an empty private findings stream for the current scan."""
+    os.makedirs(output_dir, exist_ok=True)
+    path = os.path.join(output_dir, "private.jsonl")
+    with open(path, "w", encoding="utf-8"):
+        pass
+    return path
+
+
+def append_private_jsonl(output_dir, entries, seen_lines=None):
+    """Append newly classified private findings as endpoint/package text lines."""
+    path = os.path.join(output_dir, "private.jsonl")
+    existing = seen_lines if seen_lines is not None else set()
+    if seen_lines is None and os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as stream:
+            existing.update(line.rstrip("\n") for line in stream if line.strip())
+
+    additions = []
+    for record in _build_private_entries(entries):
+        line = f"{record['endpoint']} | {record['package']}"
+        if line not in existing:
+            existing.add(line)
+            additions.append(line)
+
+    if additions:
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.writelines(f"{line}\n" for line in additions)
+            stream.flush()
+    return len(additions)
 
 
 def _normalise_evidence(value):
@@ -377,11 +411,15 @@ def generate_report(output_dir, result_file):
         json.dump(grouped, f, indent=2)
     os.replace(tmp_json, json_path)
 
-    private_lines = _build_private_txt(entries)
-    private_path = os.path.join(output_dir, "private.txt")
-    with open(private_path, "w") as f:
-        if private_lines:
-            f.write("\n".join(private_lines) + "\n")
+    private_entries = _build_private_entries(entries)
+    private_path = os.path.join(output_dir, "private.json")
+    tmp_private = private_path + ".tmp"
+    with open(tmp_private, "w", encoding="utf-8") as f:
+        json.dump(private_entries, f, indent=2)
+    os.replace(tmp_private, private_path)
+
+    private_jsonl_path = initialize_private_jsonl(output_dir)
+    append_private_jsonl(output_dir, entries)
 
     public_rows = _build_public_package_rows(entries)
     public_path = os.path.join(output_dir, "public_packages.json")
@@ -392,5 +430,6 @@ def generate_report(output_dir, result_file):
         "total": sum(len(v) for v in grouped.values()),
         "path": json_path,
         "private_path": private_path,
+        "private_jsonl_path": private_jsonl_path,
         "public_packages_path": public_path,
     }

@@ -20,6 +20,7 @@ Coverage:
 
 import json
 import os
+import threading
 import time
 import pytest
 from unittest.mock import patch, MagicMock
@@ -67,6 +68,10 @@ def _make_resolver(tmp_path, config=None):
     resolver.MAX_RETRIES = 3
     resolver.MAX_WORKERS = 20
     resolver.deep_search = config.get("enrichment", {}).get("deep_search", False)
+    resolver.output_dir = str(tmp_path)
+    resolver._private_output_lock = threading.Lock()
+    resolver._private_output_lines = set()
+    (tmp_path / "private.jsonl").write_text("")
     return resolver
 
 
@@ -172,7 +177,11 @@ class TestRegistryLookups:
     @patch("src.backend.core.registry_resolver.registry_check", return_value=False)
     def test_npm_private_package_resolves_false(self, mock_check, tmp_path):
         entries = [
-            {"type": "js", "filename": "a.js", "dependency": "@mycompany/internal-sdk", "version": "1"},
+            {
+                "type": "js", "filename": "a.js",
+                "sourceEndpoint": "https://example.test/assets/app.js",
+                "dependency": "@mycompany/internal-sdk", "version": "1",
+            },
         ]
         rf = tmp_path / "results.jsonl"
         _write_jsonl(rf, entries)
@@ -182,6 +191,63 @@ class TestRegistryLookups:
 
         result = _read_jsonl(rf)
         assert result[0]["isPublic"] is False
+        private_jsonl = tmp_path / "private.jsonl"
+        assert private_jsonl.read_text() == (
+            "https://example.test/assets/app.js | @mycompany/internal-sdk\n"
+        )
+
+    def test_private_jsonl_is_updated_before_enrichment_finishes(self, tmp_path):
+        entries = [
+            {
+                "type": "js", "filename": "private.js",
+                "dependency": "private-package", "version": "",
+            },
+            {
+                "type": "js", "filename": "slow.js",
+                "dependency": "slow-package", "version": "",
+            },
+        ]
+        result_file = tmp_path / "results.jsonl"
+        _write_jsonl(result_file, entries)
+        resolver = _make_resolver(tmp_path)
+        slow_check_started = threading.Event()
+        release_slow_check = threading.Event()
+        errors = []
+
+        def check_with_backoff(registry, dependency, url, method):
+            if dependency == "private-package":
+                return False
+            slow_check_started.set()
+            if not release_slow_check.wait(timeout=5):
+                raise TimeoutError("test did not release blocked registry lookup")
+            return True
+
+        resolver._check_with_backoff = check_with_backoff
+
+        def enrich():
+            try:
+                resolver.enrich(str(result_file))
+            except Exception as error:
+                errors.append(error)
+
+        worker = threading.Thread(target=enrich)
+        worker.start()
+        try:
+            assert slow_check_started.wait(timeout=3)
+            private_jsonl = tmp_path / "private.jsonl"
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if private_jsonl.read_text().strip():
+                    break
+                time.sleep(0.01)
+            assert private_jsonl.read_text() == "private.js | private-package\n"
+            assert worker.is_alive(), "Enrichment unexpectedly finished before the blocked lookup"
+        finally:
+            release_slow_check.set()
+            worker.join(timeout=5)
+
+        assert not worker.is_alive()
+        assert errors == []
 
     @patch("src.backend.core.registry_resolver.registry_check", return_value=True)
     def test_pypi_public_package_resolves_true(self, mock_check, tmp_path):

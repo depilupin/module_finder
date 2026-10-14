@@ -231,9 +231,43 @@ class TestPackageNormalization:
         assert "@acme/ui" in js_deps
         assert js_deps.count("@babel/core") == 1
 
-        private_path = tmp_path / "private.txt"
-        private_lines = private_path.read_text().strip().splitlines()
-        assert any("@acme/ui" in line for line in private_lines)
+        private_path = tmp_path / "private.json"
+        private_entries = json.loads(private_path.read_text())
+        assert {
+            "endpoint": "c.js",
+            "package": "@acme/ui",
+        } in private_entries
+        private_jsonl = (tmp_path / "private.jsonl").read_text().splitlines()
+        assert "c.js | @acme/ui" in private_jsonl
+
+    def test_private_outputs_dedupe_endpoint_package_pairs(self, tmp_path):
+        entries = [
+            {
+                "type": "js", "filename": "bundle.js",
+                "dependency": "internal-lib", "version": "1",
+                "isPublic": False,
+            },
+            {
+                "type": "js", "filename": "other-bundle.js",
+                "dependency": "internal-lib", "version": "1",
+                "isPublic": False,
+            },
+        ]
+        rf = tmp_path / "results.jsonl"
+        _write_results(rf, entries)
+
+        result = generate_report(str(tmp_path), str(rf))
+
+        assert result["private_path"] == str(tmp_path / "private.json")
+        assert result["private_jsonl_path"] == str(tmp_path / "private.jsonl")
+        assert json.loads((tmp_path / "private.json").read_text()) == [
+            {"endpoint": "bundle.js", "package": "internal-lib"},
+            {"endpoint": "other-bundle.js", "package": "internal-lib"},
+        ]
+        assert (tmp_path / "private.jsonl").read_text().splitlines() == [
+            "bundle.js | internal-lib",
+            "other-bundle.js | internal-lib",
+        ]
 
 
 class TestVersionMetadata:

@@ -131,9 +131,11 @@ When using Mode 2 (Alive Subdomains), Mode 3 (Target URLs), or Mode 4 (Domain Li
 3. Enter `/app/output/domains.txt` at the CLI prompt.
 
 The `/app/output` volume keeps scan artifacts on the host, including
-`scan_result.json`, `scan_result.jsonl`, `private.txt`, `public_packages.json`,
-and `failures.jsonl`. Mount `/app/.cache` as well to retain registry cache data
-between container runs.
+`scan_result.json`, `scan_result.jsonl`, `private.jsonl`, `private.json`,
+`public_packages.json`, and `failures.jsonl`. `private.jsonl` is incrementally
+updated as non-public packages are classified, so confirmed findings remain
+available if the scan is interrupted. Mount `/app/.cache` as well to retain
+registry cache data between container runs.
 
 ---
 
@@ -181,6 +183,10 @@ identifies the exact URL or file endpoint that produced the observation;
 Parser download or parse failures are written to `failures.jsonl` in the output
 directory with the URL, HTTP status when available, retry count, error, and
 download/parse statuses.
+Private findings are written incrementally to `private.jsonl` as
+`endpoint | package-name` lines. The completed `private.json` is a JSON array of
+objects with `endpoint` and `package` fields; duplicate package observations
+retain each distinct source endpoint.
 Malformed Maven `pom.xml` files are reported as parse failures instead of being
 silently accepted as successfully parsed.
 

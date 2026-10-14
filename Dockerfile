@@ -75,7 +75,8 @@ RUN mkdir -p src/backend/services/java_parser/libs && \
     javac -cp src/backend/services/java_parser/libs/javaparser-core-3.25.4.jar \
     src/backend/services/java_parser/Daemon.java
 
-# 9. Create persistent scan output and cache directories.
+# 9. Create persistent scan output and cache directories. The output volume
+#    retains private.jsonl incremental findings and failure diagnostics.
 RUN mkdir -p /app/output /app/.cache && chmod -R 777 /app/output /app/.cache
 VOLUME ["/app/output", "/app/.cache"]
 
