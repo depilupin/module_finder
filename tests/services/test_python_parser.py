@@ -229,7 +229,8 @@ class TestPythonAst:
         )
         _run(fresh_service, mocker, "http://x/app.py", code, result_file, lock)
         names = dep_names(read_results(result_file))
-        assert "google-cloud" in names
+        # "from google.cloud import storage" is the google-cloud-storage distribution
+        assert "google-cloud-storage" in names
         assert "azure-identity" in names
         assert "amazon-ion" in names
 

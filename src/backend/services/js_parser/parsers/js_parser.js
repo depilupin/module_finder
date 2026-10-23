@@ -127,6 +127,20 @@ function fallbackScan(source) {
   return { type: "Program", sourceType: "module", body };
 }
 
+const BLOCKED_LICENSE_TERMS = new Set([
+  "apache", "mit", "bsd", "gpl", "lgpl", "mpl", "isc", "copyright", "corp", "corporation",
+  "llc", "inc", "ltd", "gmbh", "ecmascript", "unicode", "rfc", "w3c", "iso", "ansi",
+  "standard", "specification", "version", "@version", "release", "build", "draft", "level",
+  "license", "@license", "preserve", "@preserve", "author", "@author", "all", "rights",
+  "reserved", "date", "year", "packaged", "bundle", "compiler", "runtime", "minified",
+  "this", "http", "https", "www", "github", "gitlab", "source", "file", "project",
+  "free", "pro", "icons", "fonts", "core", "edition", "commercial", "community", "loader",
+  "full", "plugin", "plugins", "theme", "themes", "ui", "assets", "dist", "node", "npm",
+  "chrome", "firefox", "safari", "edge", "ie", "opera", "android", "ios", "es", "es5", "es6",
+  "unicode-", "cc-by", "ofl", "sil", "apache-2", "lgpl-2", "gpl-2", "gpl-3", "v", "and", "or",
+]);
+const STRICT_SEMVER_REGEX = /^\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?$/;
+
 /**
  * Parses a JavaScript file using meriyah with fallback strategies
  * and regex pattern extraction so AST generation never fails.
@@ -156,7 +170,7 @@ function parseJS(base64Source, sourceUrl, depType) {
     } else {
       // Pure HTML error page with no inline script -> empty AST
       const emptyAst = { type: "Program", sourceType: "module", body: [] };
-      extractDependencies(emptyAst, null, sourceUrl, depType);
+      extractDependencies(emptyAst, null, sourceUrl, depType, "");
       return;
     }
   }
@@ -166,9 +180,7 @@ function parseJS(base64Source, sourceUrl, depType) {
 
   // Common options shared across all parse strategies
   const common = {
-    ranges: true,
-    loc: true,
-    raw: true,
+    loc: true,          // line numbers only; ranges/raw are unused and cost memory
     next: true,         // stage-3 proposals
     jsx: true,          // JSX support
     globalReturn: true, // allow top-level return (scripts/CommonJS)
@@ -207,18 +219,20 @@ function parseJS(base64Source, sourceUrl, depType) {
   // Extract license comments globally and search for JS Maps
   const licenseDeps = [];
   const commentRegex = /(?:\/\*[\s\S]*?\*\/)|(?:\/\/[^\r\n]*)/g;
+  let sawSourceMapComment = false;
 
   function emitSourceMapDiscovery(comment) {
     if (!sourceUrl) return;
-    const mapMatch = /(?:sourceMappingURL|sourceMappingURL\s*[:=])\s*([^\s\*]+)\b/i.exec(comment);
+    const mapMatch = /[#@]\s*sourceMappingURL\s*=\s*(\S+?)\s*(?:\*\/)?\s*$/i.exec(comment);
     if (!mapMatch) return;
+    sawSourceMapComment = true;
 
     const candidate = mapMatch[1].trim();
-    if (!candidate || candidate === "data:") return;
+    if (!candidate || /^data:/i.test(candidate)) return;
 
     try {
       const mapUrl = new URL(candidate, sourceUrl).href;
-      if (!/^data:|^blob:/i.test(mapUrl)) {
+      if (/^https?:/i.test(mapUrl)) {
         console.log(JSON.stringify({ type: "_map_discovery", url: mapUrl }));
       }
     } catch (e) {
@@ -231,34 +245,21 @@ function parseJS(base64Source, sourceUrl, depType) {
     const comment = match[0];
 
     // JS Map Extraction
-    emitSourceMapDiscovery(comment);
-
-    const BLOCKED_LICENSE_TERMS = new Set([
-      "apache", "mit", "bsd", "gpl", "lgpl", "mpl", "isc", "copyright", "corp", "corporation",
-      "llc", "inc", "ltd", "gmbh", "ecmascript", "unicode", "rfc", "w3c", "iso", "ansi",
-      "standard", "specification", "version", "@version", "release", "build", "draft", "level",
-      "license", "@license", "preserve", "@preserve", "author", "@author", "all", "rights",
-      "reserved", "date", "year", "packaged", "bundle", "compiler", "runtime", "minified",
-      "this", "http", "https", "www", "github", "gitlab", "source", "file", "project",
-      "free", "pro", "icons", "fonts", "core", "edition", "commercial", "community", "loader",
-      "full", "plugin", "plugins", "theme", "themes", "ui", "assets", "dist", "build"
-    ]);
-    const STRICT_SEMVER_REGEX = /^\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?$/;
+    if (comment.includes("sourceMappingURL")) emitSourceMapDiscovery(comment);
 
     // License Extraction
     if (!comment.startsWith("/*!") && !comment.includes("@license") && !comment.includes("@preserve")) {
       continue;
     }
-    const nameVerRegex = /([a-zA-Z0-9_\-\.\@]{2,})\s*(?:v|version\s+|@version\s+|@)?(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9\.]+)?)/ig;
+    const nameVerRegex = /(@?[a-zA-Z][a-zA-Z0-9_\-\.\@\/]{1,})\s*(?:v|version\s+|@version\s+|@)?(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9\.]+)?)/ig;
     let nvMatch;
     while ((nvMatch = nameVerRegex.exec(comment)) !== null) {
       let depName = nvMatch[1];
       const depVer = nvMatch[2];
 
       // Strip leading/trailing punctuation cleanly
-      depName = depName.replace(/^[.:,;\-_/!*#@]+/, (m) => m.includes('@') ? '@' : '').replace(/[-_.:,;\/!*#]+$/, '');
+      depName = depName.replace(/^[.:,;\-_/!*#]+/, "").replace(/[-_.:,;\/!*#@]+$/, '');
       if (!depName || depName.length < 2) continue;
-      if (depName.endsWith("-") || depName.endsWith("_")) continue;
 
       // Font Awesome check
       if (/font\s*awesome/i.test(comment) && (depName.toLowerCase() === "free" || depName.toLowerCase() === "pro")) {
@@ -277,9 +278,25 @@ function parseJS(base64Source, sourceUrl, depType) {
             object: { type: "Identifier", name: depName, isLicenseDep: true },
             property: { type: "Identifier", name: "version" }
           },
-          right: { type: "Literal", value: depVer, raw: `"${depVer}"` },
+          right: { type: "Literal", value: depVer },
           loc: { start: { line: 1, column: 0 }, end: { line: 1, column: 0 } }
       });
+    }
+  }
+
+  // Many builds ship "hidden" source maps (no sourceMappingURL comment). Probe the
+  // conventional sibling location once per bundle.
+  if (!sawSourceMapComment && depType === "js" && sourceUrl && /^https?:/i.test(sourceUrl)) {
+    try {
+      const u = new URL(sourceUrl);
+      if (/\.(?:js|mjs|cjs)$/i.test(u.pathname)) {
+        u.pathname += ".map";
+        u.search = "";
+        u.hash = "";
+        console.log(JSON.stringify({ type: "_map_discovery", url: u.href, speculative: true }));
+      }
+    } catch (_) {
+      // ignore
     }
   }
 
@@ -292,7 +309,7 @@ function parseJS(base64Source, sourceUrl, depType) {
   }
 
   // Pass directly in memory! No JSON to disk.
-  extractDependencies(ast, null, sourceUrl, depType);
+  extractDependencies(ast, null, sourceUrl, depType, source);
 }
 
 // --- CLI entry point ---
@@ -340,7 +357,7 @@ if (require.main === module) {
         }
       } catch (err) {
         currentBuffer = "";
-        console.error(`{"error": "${err.message}"}`);
+        console.error(JSON.stringify({ error: String(err && err.message || err) }));
         console.log("IPC_DONE");
       }
     });

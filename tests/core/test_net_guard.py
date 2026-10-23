@@ -38,17 +38,25 @@ class TestIsConnected:
         mock_conn.close.assert_called_once()
 
     def test_returns_true_when_stage2_succeeds_and_stage1_fails(self):
-        # Stage 1 create_connection fails, getaddrinfo succeeds
+        # Stage 1 (1.1.1.1) fails; stage 2 resolves and connects to cloudflare.com
+        mock_conn = MagicMock()
+        with patch("utils.net_guard.socket.create_connection", side_effect=[OSError, mock_conn]) as conn:
+            assert _is_connected() is True
+        assert conn.call_args_list[1].args[0][0] == "cloudflare.com"
+        mock_conn.close.assert_called_once()
+
+    def test_cached_dns_alone_does_not_count_as_online(self):
+        # A resolver cache can answer getaddrinfo while the uplink is down;
+        # without a successful TCP connect the guard must report offline.
         with patch("utils.net_guard.socket.create_connection", side_effect=OSError):
             with patch("utils.net_guard.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", 443))]):
-                assert _is_connected() is True
+                assert _is_connected() is False
 
     def test_returns_true_when_stage3_succeeds_and_stages1_2_fail(self):
         mock_conn = MagicMock()
-        # Stage 1 fails (1st call), Stage 3 succeeds (2nd call)
-        with patch("utils.net_guard.socket.create_connection", side_effect=[OSError, mock_conn]):
-            with patch("utils.net_guard.socket.getaddrinfo", side_effect=socket.gaierror):
-                assert _is_connected() is True
+        # Stages 1 and 2 fail, stage 3 (8.8.8.8:53) succeeds
+        with patch("utils.net_guard.socket.create_connection", side_effect=[OSError, OSError, mock_conn]):
+            assert _is_connected() is True
         mock_conn.close.assert_called_once()
 
     def test_returns_false_when_all_stages_fail(self):
@@ -227,12 +235,11 @@ class TestFetcherPausesWhenOffline:
         mock_response.raise_for_status = MagicMock()
         mock_response.text = "hello"
 
-        original_session_get = fetcher_module.session.get
-        fetcher_module.session.get = lambda *a, **kw: mock_response
-
         result_holder = []
 
-        try:
+        # patch.object removes the instance attribute afterwards; assigning the
+        # original bound method back would shadow later class-level patches.
+        with patch.object(fetcher_module.session, "get", lambda *a, **kw: mock_response):
             # Patch the guard reference that fetcher.py actually uses
             with patch("utils.fetcher.net_guard", test_guard):
                 t = threading.Thread(
@@ -251,8 +258,6 @@ class TestFetcherPausesWhenOffline:
 
             assert len(result_holder) == 1, "fetch should complete after coming online"
             assert result_holder[0] == "hello"
-        finally:
-            fetcher_module.session.get = original_session_get
 
 
 # ---------------------------------------------------------------------------

@@ -45,21 +45,28 @@ public class Daemon {
                 if (line.isEmpty()) continue;
 
                 if (line.startsWith("CHUNK|")) {
-                    String[] parts = line.split("\\|", 3);
-                    if (parts.length == 3) {
-                        buffer.append(parts[2]);
-                    }
+                    // The base64 slice follows the last '|' (the URL may contain '|')
+                    buffer.append(line.substring(line.lastIndexOf('|') + 1));
                 } else if (line.startsWith("EXECUTE|")) {
-                    String[] parts = line.split("\\|", 2);
-                    String url = parts.length == 2 ? parts[1] : "unknown";
+                    String url = line.substring("EXECUTE|".length());
+                    if (url.isEmpty()) url = "unknown";
 
                     try {
                         byte[] decodedBytes = Base64.getDecoder().decode(buffer.toString());
                         String sourceCode = new String(decodedBytes, "UTF-8");
 
                         CompilationUnit cu = StaticJavaParser.parse(sourceCode);
+                        // Imports under the file's own top-level package (e.g. com.acme.*)
+                        // are project classes, not third-party artifacts.
+                        String ownRoot = cu.getPackageDeclaration()
+                            .map(p -> {
+                                String[] seg = p.getNameAsString().split("\\.");
+                                return seg.length >= 2 ? seg[0] + "." + seg[1] + "." : null;
+                            })
+                            .orElse(null);
                         for (ImportDeclaration id : cu.findAll(ImportDeclaration.class)) {
                             String dep = id.getNameAsString();
+                            if (ownRoot != null && (dep + ".").startsWith(ownRoot)) continue;
                             // Use escapeJson() to produce valid JSON even if dep or url
                             // contains quotes, backslashes, or control characters.
                             System.out.println(

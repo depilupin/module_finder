@@ -2,7 +2,7 @@ import sys
 import json
 import base64
 import libcst as cst
-from libcst.metadata import PositionProvider
+import libcst.helpers as helpers
 
 KNOWN_PYTHON_NAMESPACES = {
     "google",         # google.cloud, google.auth, google.protobuf
@@ -17,39 +17,76 @@ KNOWN_PYTHON_NAMESPACES = {
     "paste",          # paste.deploy
 }
 
+# Namespace sub-packages whose distribution names include a third segment
+# (google.cloud.storage -> google-cloud-storage, azure.mgmt.compute -> azure-mgmt-compute).
+_THREE_LEVEL_NAMESPACES = {
+    ("google", "cloud"), ("azure", "mgmt"), ("azure", "storage"), ("azure", "keyvault"),
+    ("azure", "ai"), ("azure", "monitor"), ("azure", "eventhub"), ("azure", "servicebus"),
+}
+
+# google.* modules shipped by distributions with different names
+_GOOGLE_DISTRIBUTIONS = {
+    "protobuf": "protobuf",
+    "auth": "google-auth",
+    "oauth2": "google-auth",
+    "api_core": "google-api-core",
+    "rpc": "googleapis-common-protos",
+    "type": "googleapis-common-protos",
+}
+
+
 def resolve_python_package(full_name: str) -> str:
     if not full_name:
         return ""
     parts = full_name.split(".")
-    if len(parts) >= 2 and parts[0] in KNOWN_PYTHON_NAMESPACES:
-        return f"{parts[0]}-{parts[1]}"
-    return parts[0]
+    root = parts[0]
+    if root == "__future__":
+        return ""
+    if len(parts) >= 2 and root in KNOWN_PYTHON_NAMESPACES:
+        if root == "google" and parts[1] in _GOOGLE_DISTRIBUTIONS:
+            return _GOOGLE_DISTRIBUTIONS[parts[1]]
+        if len(parts) >= 3 and (root, parts[1]) in _THREE_LEVEL_NAMESPACES:
+            return "-".join(p.replace("_", "-") for p in parts[:3])
+        return f"{root}-{parts[1].replace('_', '-')}"
+    return root
+
 
 class DependencyExtractor(cst.CSTVisitor):
-    METADATA_DEPENDENCIES = (PositionProvider,)
 
     def __init__(self):
         super().__init__()
         self.dependencies = set()
 
+    def _add(self, name):
+        pkg = resolve_python_package(name)
+        if pkg:
+            self.dependencies.add(pkg)
+
     def visit_Import(self, node: "cst.Import"):
         for alias in node.names:
-            import libcst.helpers as helpers
             name = helpers.get_full_name_for_node(alias.name)
             if name:
-                pkg = resolve_python_package(name)
-                if pkg:
-                    self.dependencies.add(pkg)
+                self._add(name)
         return False
 
     def visit_ImportFrom(self, node: "cst.ImportFrom"):
+        # Relative imports (from . import x, from .utils import y) are local modules
+        if node.relative:
+            return False
         if node.module:
-            import libcst.helpers as helpers
             name = helpers.get_full_name_for_node(node.module)
-            if name:
-                pkg = resolve_python_package(name)
-                if pkg:
-                    self.dependencies.add(pkg)
+            if not name:
+                return False
+            parts = name.split(".")
+            # "from google.cloud import storage" imports the google-cloud-storage distribution
+            if (len(parts) == 2 and tuple(parts) in _THREE_LEVEL_NAMESPACES
+                    and not isinstance(node.names, cst.ImportStar)):
+                for alias in node.names:
+                    sub = helpers.get_full_name_for_node(alias.name)
+                    if sub:
+                        self._add(f"{name}.{sub}")
+                return False
+            self._add(name)
         return False
 
 
@@ -58,7 +95,7 @@ def parse_python(source_code, source_url):
         module = cst.parse_module(source_code)
         extractor = DependencyExtractor()
         module.visit(extractor)
-        for dep in extractor.dependencies:
+        for dep in sorted(extractor.dependencies):
             # We don't know versions for standard AST imports
             print(json.dumps({
                 "type": "python_package",
@@ -71,6 +108,7 @@ def parse_python(source_code, source_url):
     except Exception as e:
         print(json.dumps({"error": str(e)}), file=sys.stderr)
 
+
 def main():
     """
     Python AST Daemon using libcst.
@@ -78,36 +116,34 @@ def main():
       CHUNK|<url>|<b64_data>
       EXECUTE|<url>
     """
-    current_buffer = ""
+    chunks = []
     while True:
         line = sys.stdin.readline()
         if not line:
             break
         line = line.strip()
         if not line: continue
-        
+
         try:
             if line.startswith("CHUNK|"):
-                # CHUNK|sourceUrl|base64Chunk
-                parts = line.split("|", 2)
-                if len(parts) == 3:
-                    current_buffer += parts[2]
+                # The base64 slice follows the last '|' (the URL may contain '|')
+                chunks.append(line.rsplit("|", 1)[1])
             elif line.startswith("EXECUTE|"):
-                # EXECUTE|sourceUrl
-                parts = line.split("|", 1)
-                source_url = parts[1] if len(parts) == 2 else "unknown"
-                source_code = base64.b64decode(current_buffer).decode("utf-8")
+                source_url = line[len("EXECUTE|"):] or "unknown"
+                source_code = base64.b64decode("".join(chunks)).decode("utf-8", errors="replace")
+                chunks = []
+                if source_code.startswith("﻿"):
+                    source_code = source_code[1:]
                 parse_python(source_code, source_url)
-                
-                # Cleanup and signify done
-                current_buffer = ""
+
                 print("IPC_DONE")
                 sys.stdout.flush()
         except Exception as e:
-            current_buffer = ""
+            chunks = []
             print(json.dumps({"error": str(e)}), file=sys.stderr)
             print("IPC_DONE")
             sys.stdout.flush()
+
 
 if __name__ == "__main__":
     main()

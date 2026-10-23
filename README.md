@@ -26,14 +26,16 @@ Spawning interpreters per file is eliminated through pre-warmed daemon pools:
 ### 4. Phase 5: Supply Chain & Registry Enrichment Engine
 After AST extraction completes, Module Finder executes an automated deduplication and enrichment phase:
 - **Deduplication**: Aggregates tens of thousands of raw import statements down to unique `(ecosystem, package, version)` tuples.
-- **Zero-Cost Standard Library Pre-Filtering**: 40 Node.js core modules (`fs`, `path`, `http`, `crypto`, etc.), Python stdlib modules (`sys.stdlib_module_names`), and Java standard libraries (`java.*`, `javax.*`) resolve locally to `STDLIB_OR_LOCAL` with **0 network calls**.
+- **Zero-Cost Standard Library Pre-Filtering**: 40 Node.js core modules (`fs`, `path`, `http`, `crypto`, etc.), Python stdlib modules (`sys.stdlib_module_names`), and Java standard libraries (`java.*`, `javax.*`) resolve locally to `STDLIB_OR_LOCAL` with **0 network calls**. Names that come from a dependency manifest (e.g. the npm `events` polyfill or the PyPI `dataclasses` backport) are always looked up.
 - **Canonical PyPI Import Mapping**: Automatically normalizes ~90 common Python module mismatches (e.g., `cv2` $\rightarrow$ `opencv-python`, `PIL` $\rightarrow$ `pillow`, `yaml` $\rightarrow$ `pyyaml`, `sklearn` $\rightarrow$ `scikit-learn`).
 - **4-Tier Dependency Confusion Triage (1.C)**:
   - `PUBLIC`: Claimed and published on official public registries (npm, PyPI, Maven, Packagist).
   - `UNCLAIMED_PUBLIC` (**CRITICAL**): Unscoped 404 package name. Vulnerable to public namespace pre-emption/takeover!
   - `SCOPED_PRIVATE_UNCLAIMED_ORG` (**HIGH**): Scoped package (e.g. `@corp/billing`), but the npm organization scope is unregistered and can be claimed by an attacker.
-  - `SCOPED_PRIVATE_CLAIMED_ORG` (**LOW/SAFE**): Scoped package owned and protected by the enterprise organization.
-  - `STDLIB_OR_LOCAL` (**INFO**): Built-in runtime modules or local relative source files.
+  - `SCOPED_PRIVATE_CLAIMED_ORG` (**MEDIUM**): Scoped package whose npm scope is already claimed (org, user, or published packages) — outsiders cannot publish into it; confirm the owner is the target.
+  - `NOT_FOUND_WEAK_EVIDENCE` (**LOW**): Not found, but the name was only inferred from weak evidence (license banner, Python import name, PHP namespace, Java class import), so it is probably not a package-manager reference.
+  - `UNVERIFIED` (**LOW**): The registry lookup was inconclusive (network error/rate limit). Not cached; re-run to verify.
+  - `STDLIB_OR_LOCAL` (**INFO**): Built-in runtime modules, local files/aliases, or npm names that can no longer be registered (e.g. uppercase).
 - **OSV.dev Open Vulnerability Correlation (1.D)**:
   - Batch queries `POST https://api.osv.dev/v1/querybatch` for public versioned packages to correlate known CVEs and GHSAs.
   - OSV lookups use concrete package versions only. Dependency constraints and ranges (for example `^1.2.3`, `>=1.2.3`, or `1.2.x`) are not treated as installed versions and are not queried.
@@ -41,7 +43,7 @@ After AST extraction completes, Module Finder executes an automated deduplicatio
 - **Multi-Tier Rate Limiting & 7-Day Persistent Cache**:
   - Per-registry token-bucket rate limits (npm: 50/s, PyPI: 20/s, Packagist: 20/s, Maven: 10/s).
   - Atomic JSON disk cache (`.cache/registry_cache.json`) with thread safety and configurable 7-day TTL. Registry lookup results and OSV vulnerability results are persisted.
-  - Registry HTTP 200 confirms that a package exists and 404 confirms it is absent. Other HTTP statuses and network failures are inconclusive and retried; after retries are exhausted, the resolver conservatively defaults to public rather than declaring a package unclaimed.
+  - Registry HTTP 200 confirms that a package exists and 404 confirms it is absent. Other HTTP statuses and network failures are inconclusive and retried; after retries are exhausted, the dependency is marked `UNVERIFIED` (`isPublic: null`) — never declared unclaimed — and the inconclusive result is not cached.
 
 ### 5. 6-Point Quality & False-Positive Elimination Shields
 Eliminates junk dependencies and noise commonly found in client-side bundles:
@@ -136,6 +138,38 @@ The `/app/output` volume keeps scan artifacts on the host, including
 updated as non-public packages are classified, so confirmed findings remain
 available if the scan is interrupted. Mount `/app/.cache` as well to retain
 registry cache data between container runs.
+
+### Option C — HTTP API
+Copy `.env.example` to `.env` and set `MODULE_FINDER_API_KEY` (the CLI and API load it automatically; Docker: `--env-file .env`).
+Full reference (request/response schemas, live event payloads, client examples): **[API.md](API.md)**.
+Frontend contract with TypeScript types: **[REQ_RES.md](REQ_RES.md)** · Before deploying: **[DEPLOY.md](DEPLOY.md)** · Capacity & scaling (raising `MAX_SCANS`): **[INFRA.md](INFRA.md)**.
+
+```bash
+MODULE_FINDER_API_KEY=change-me uv run module-finder-api        # http://localhost:8000/docs
+# or: docker run --rm -p 8000:8000 -e MODULE_FINDER_API_KEY=change-me \
+#       -v $(pwd)/output:/app/output -v $(pwd)/.cache:/app/.cache module-finder module-finder-api
+```
+
+| Method & path | Purpose |
+|---|---|
+| `POST /scans` | Start a scan. Body: `{"mode": "domain", "target": "example.com"}`, or `{"mode": "alive_hosts" \| "urls", "targets": [...]}`; optional `"parsers": ["js","python",...]`. Returns `202` with the scan `id`. |
+| `GET /scans` · `GET /scans/{id}` | List scans / get one scan's state (`queued`, `running`, `completed`, `failed`, `cancelled`) and summary counts. |
+| `GET /scans/{id}/events` | Live progress as Server-Sent Events (`status`, `phase`, `progress`, `error`, `log`). Replays past events; reconnects resume via `Last-Event-ID`. |
+| `GET /scans/{id}/results` | Findings, private packages, and public packages once the scan is `completed` (`409` before that). |
+| `DELETE /scans/{id}` | Cancel a scan, including its recon tools and parser daemons. |
+
+```bash
+ID=$(curl -s -X POST localhost:8000/scans -H "X-API-Key: change-me" -H 'content-type: application/json' \
+      -d '{"mode":"domain","target":"example.com"}' | jq -r .id)
+curl -N -H "X-API-Key: change-me" localhost:8000/scans/$ID/events     # live progress
+curl -s -H "X-API-Key: change-me" localhost:8000/scans/$ID/results | jq .summary
+```
+
+Each scan runs in its own process; results live in `output/api/<id>/`. Settings:
+`MODULE_FINDER_API_KEY` (unset = no auth — only for local use), `MODULE_FINDER_MAX_SCANS`
+(concurrent scans, default 2; extra requests get `429`), `MODULE_FINDER_API_HOST` /
+`MODULE_FINDER_API_PORT` (default `0.0.0.0:8000`), `MODULE_FINDER_SCANS_DIR`.
+Only scan targets you are authorized to test.
 
 ---
 

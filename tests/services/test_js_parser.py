@@ -145,12 +145,50 @@ class TestPackageLockJson:
             "packages": {
                 "node_modules/react": {"version": "18.2.0"},
                 "node_modules/some-pkg/node_modules/react": {"version": "17.0.2"},
+                "node_modules/other/node_modules/react": {"version": "18.2.0"},
             }
         }
         mocker.patch(JSON_MAP_FETCH, return_value=data)
         extract_dependencies_from_package_lock_json("http://x/package-lock.json", out, None, lock)
         rows = read_results(out)
-        assert [r["dependency"] for r in rows].count("react") == 1
+        # Each installed version is kept (nested copies matter for vulnerability
+        # correlation), but identical name+version pairs are written once.
+        assert sorted((r["dependency"], r["version"]) for r in rows) == [
+            ("react", "17.0.2"), ("react", "18.2.0"),
+        ]
+
+    def test_v1_lockfile_dependencies_tree(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {
+            "lockfileVersion": 1,
+            "dependencies": {
+                "express": {"version": "4.17.1", "dependencies": {
+                    "debug": {"version": "2.6.9"},
+                }},
+                "@acme/internal": {"version": "1.0.0"},
+            },
+        }
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_lock_json("http://x/package-lock.json", out, None, lock)
+        assert dep_map(read_results(out)) == {
+            "express": "4.17.1", "debug": "2.6.9", "@acme/internal": "1.0.0",
+        }
+
+    def test_workspace_entries_use_declared_name(self, tmp_path, lock, mocker):
+        out = str(tmp_path / "out.jsonl")
+        data = {
+            "packages": {
+                "": {"name": "root"},
+                "packages/ui": {"name": "@acme/ui", "version": "0.1.0"},
+                "packages/unnamed": {"version": "0.0.1"},
+                "node_modules/@acme/ui": {"resolved": "packages/ui", "link": True},
+            }
+        }
+        mocker.patch(JSON_MAP_FETCH, return_value=data)
+        extract_dependencies_from_package_lock_json("http://x/package-lock.json", out, None, lock)
+        names = dep_names(read_results(out))
+        assert "@acme/ui" in names
+        assert "packages" not in names
 
     def test_empty_lock_file(self, tmp_path, lock, mocker):
         out = str(tmp_path / "out.jsonl")

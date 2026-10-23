@@ -17,20 +17,28 @@ class DependencyVisitor extends NodeVisitorAbstract {
     }
 
     public function leaveNode(Node $node) {
-        // Look for 'use X\Y;'
+        // Look for 'use X\Y;' (single-segment names such as Exception are PHP built-ins)
         if ($node instanceof Node\Stmt\Use_) {
             foreach ($node->uses as $use) {
                 $dep = $use->name->toString();
-                $this->addDependency('php_package', $dep);
+                if (strpos($dep, '\\') !== false) {
+                    $this->addDependency('php_package', $dep);
+                }
+            }
+        }
+        // Grouped imports: 'use X\{Y, Z};'
+        if ($node instanceof Node\Stmt\GroupUse) {
+            $prefix = $node->prefix->toString();
+            foreach ($node->uses as $use) {
+                $this->addDependency('php_package', $prefix . '\\' . $use->name->toString());
             }
         }
         // Look for 'require' or 'include'
         if ($node instanceof Node\Expr\Include_) {
             if ($node->expr instanceof Node\Scalar\String_) {
                 $dep = $node->expr->value;
-                $isLocal = (substr($dep, -4) === '.php') || (strpos($dep, './') === 0) || (strpos($dep, '/') === 0);
-                $type = $isLocal ? 'php_local_file' : 'php_package';
-                $this->addDependency($type, $dep);
+                // include/require always load files, never Composer packages by name
+                $this->addDependency('php_local_file', $dep);
             }
         }
         // Look for $wp_version = 'X';
@@ -71,14 +79,13 @@ while (($line = fgets(STDIN)) !== false) {
 
     try {
         if (strpos($line, "CHUNK|") === 0) {
-            $parts = explode("|", $line, 3);
-            if (count($parts) === 3) {
-                $buffer .= $parts[2];
-            }
+            // The base64 slice follows the last '|' (the URL may contain '|')
+            $buffer .= substr($line, strrpos($line, "|") + 1);
         } elseif (strpos($line, "EXECUTE|") === 0) {
-            $parts = explode("|", $line, 2);
-            $url = isset($parts[1]) ? $parts[1] : "unknown";
+            $url = substr($line, strlen("EXECUTE|"));
+            if ($url === "" || $url === false) $url = "unknown";
             $sourceCode = base64_decode($buffer);
+            $buffer = "";
             
             try {
                 $stmts = $parser->parse($sourceCode);
@@ -88,9 +95,9 @@ while (($line = fgets(STDIN)) !== false) {
                 $traverser->traverse($stmts);
 
                 foreach ($visitor->dependencies as $dep) {
-                    echo json_encode($dep) . "\n";
+                    echo json_encode($dep, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
                 }
-            } catch (Error $e) {
+            } catch (\Throwable $e) {
                 file_put_contents('php://stderr', json_encode(["error" => "Parse Error: " . $e->getMessage()]) . "\n");
             }
             
@@ -98,7 +105,7 @@ while (($line = fgets(STDIN)) !== false) {
             echo "IPC_DONE\n";
             fflush(STDOUT);
         }
-    } catch (Exception $e) {
+    } catch (\Throwable $e) {
         $buffer = "";
         file_put_contents('php://stderr', json_encode(["error" => $e->getMessage()]) . "\n");
         echo "IPC_DONE\n";

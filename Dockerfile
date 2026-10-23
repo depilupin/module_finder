@@ -2,16 +2,31 @@ FROM kalilinux/kali-rolling
 
 # Keep the base image consistent with Kali's package model and avoid mixing Debian
 # repositories into a Kali container.
+#
+# Runtime tunables (override with `docker run -e ...`):
+#   MODULE_FINDER_TLS_VERIFY          TLS verification for target downloads and registry checks.
+#   MODULE_FINDER_MAX_RESPONSE_BYTES  Largest response body a parser downloads (25 MiB).
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     DEBIAN_FRONTEND=noninteractive \
     PYTHONPATH="/app" \
-    PATH="/app/.venv/bin:/usr/local/bin:$PATH"
+    PATH="/app/.venv/bin:/usr/local/bin:$PATH" \
+    MODULE_FINDER_TLS_VERIFY="true" \
+    MODULE_FINDER_MAX_RESPONSE_BYTES="26214400"
+
+# Pinned tool versions (bump deliberately; checksums are verified at build time).
+ARG KATANA_VERSION=1.7.0
+ARG JAVAPARSER_VERSION=3.25.4
+ARG JAVAPARSER_SHA1=bb8741a88669c9748552ef4a7d51bcc0301b5546
+# Set automatically by BuildKit (amd64 / arm64).
+ARG TARGETARCH=amd64
 
 WORKDIR /app
 
 # 1. Install the base OS toolchain and the runtime dependencies needed by Module
-#    Finder when running on Kali.
+#    Finder when running on Kali. Node.js runs the JS AST parser, PHP the PHP AST
+#    parser, and the JDK the Java AST parser. The WordPress parser no longer needs
+#    PHP, and no headless browser is used, so chromium is not installed.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         apt-transport-https \
@@ -34,18 +49,26 @@ RUN apt-get update \
         php-mbstring \
         php-curl \
         composer \
-        chromium \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Download and install pre-compiled Katana binary directly from GitHub releases.
-RUN curl -L -o /tmp/katana.zip https://github.com/projectdiscovery/katana/releases/download/v1.1.0/katana_1.1.0_linux_amd64.zip && \
-    unzip /tmp/katana.zip -d /tmp/ && \
-    mv /tmp/katana /usr/local/bin/katana && \
-    rm -rf /tmp/katana*
+# 2. Install the pinned Katana release (>= 1.7 for the -jc / -ef crawl flags used
+#    in Phase 2), verifying the archive against the release checksum file.
+RUN set -eux; \
+    cd /tmp; \
+    zip="katana_${KATANA_VERSION}_linux_${TARGETARCH}.zip"; \
+    curl -fsSL --retry 5 --retry-all-errors -o "$zip" \
+        "https://github.com/projectdiscovery/katana/releases/download/v${KATANA_VERSION}/${zip}"; \
+    curl -fsSL --retry 5 --retry-all-errors -o katana-checksums.txt \
+        "https://github.com/projectdiscovery/katana/releases/download/v${KATANA_VERSION}/katana-${KATANA_VERSION}-checksums.txt"; \
+    grep " ${zip}\$" katana-checksums.txt | sha256sum -c -; \
+    unzip -o "$zip" katana -d /usr/local/bin/; \
+    chmod +x /usr/local/bin/katana; \
+    katana -version; \
+    rm -f /tmp/katana*
 
-# 3. Copy uv package manager binaries.
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+# 3. Copy the pinned uv package manager binaries.
+COPY --from=ghcr.io/astral-sh/uv:0.12.5 /uv /uvx /usr/local/bin/
 
 # 4. Copy Python dependency manifests first to leverage Docker layer caching.
 COPY pyproject.toml uv.lock ./
@@ -53,33 +76,51 @@ COPY pyproject.toml uv.lock ./
 # Install Python deps into the project virtual environment.
 RUN uv sync --frozen --no-install-project
 
-# 5. Copy the rest of the project code and sync the project itself.
-COPY . .
-RUN uv sync --frozen
-
-# 6. Pre-install and cache the JS AST parser dependencies.
+# 5. Install parser dependencies from their manifests only, so code changes do not
+#    invalidate these layers. (node_modules/, vendor/ and libs/ are excluded by
+#    .dockerignore, so the later `COPY . .` never overwrites them.)
+COPY src/backend/services/js_parser/package.json src/backend/services/js_parser/package-lock.json \
+     src/backend/services/js_parser/
 RUN cd src/backend/services/js_parser && \
-    npm install --omit=dev --no-audit --no-fund && \
-    npm cache clean --force && \
-    node --check parsers/js_version_extractor.js && \
-    node --check parsers/js_parser.js
+    npm ci --omit=dev --no-audit --no-fund && \
+    npm cache clean --force
 
-# 7. Pre-install and cache the PHP parser dependencies.
+COPY src/backend/services/php_parser/composer.json src/backend/services/php_parser/composer.lock \
+     src/backend/services/php_parser/
 RUN cd src/backend/services/php_parser && \
     composer install --no-dev --optimize-autoloader --no-interaction --no-cache
 
-# 8. Pre-download JavaParser jar and pre-compile the Java AST daemon.
-RUN mkdir -p src/backend/services/java_parser/libs && \
-    curl -L -o src/backend/services/java_parser/libs/javaparser-core-3.25.4.jar \
-    https://repo1.maven.org/maven2/com/github/javaparser/javaparser-core/3.25.4/javaparser-core-3.25.4.jar && \
-    javac -cp src/backend/services/java_parser/libs/javaparser-core-3.25.4.jar \
-    src/backend/services/java_parser/Daemon.java
+RUN set -eux; \
+    mkdir -p src/backend/services/java_parser/libs; \
+    jar="src/backend/services/java_parser/libs/javaparser-core-${JAVAPARSER_VERSION}.jar"; \
+    curl -fsSL --retry 5 --retry-all-errors -o "$jar" \
+        "https://repo1.maven.org/maven2/com/github/javaparser/javaparser-core/${JAVAPARSER_VERSION}/javaparser-core-${JAVAPARSER_VERSION}.jar"; \
+    echo "${JAVAPARSER_SHA1}  ${jar}" | sha1sum -c -
 
-# 9. Create persistent scan output and cache directories. The output volume
-#    retains private.jsonl incremental findings and failure diagnostics.
+# 6. Copy the rest of the project code and sync the project itself.
+COPY . .
+RUN uv sync --frozen
+
+# 7. Validate the parser daemons and pre-compile the Java AST daemon. Compiling
+#    after the source copy keeps Daemon.class in step with Daemon.java (the
+#    service also recompiles when the source is newer).
+RUN set -eux; \
+    node --check src/backend/services/js_parser/parsers/js_version_extractor.js; \
+    node --check src/backend/services/js_parser/parsers/js_parser.js; \
+    php -l src/backend/services/php_parser/daemon.php; \
+    javac -cp "src/backend/services/java_parser/libs/javaparser-core-${JAVAPARSER_VERSION}.jar" \
+        src/backend/services/java_parser/Daemon.java; \
+    python -c "import src.backend.core.orchestrator, src.frontend.cli"
+
+# 8. Create persistent scan output and cache directories. The output volume
+#    retains private.jsonl incremental findings and failure diagnostics; the
+#    cache volume keeps registry lookups (inconclusive lookups are never cached).
 RUN mkdir -p /app/output /app/.cache && chmod -R 777 /app/output /app/.cache
 VOLUME ["/app/output", "/app/.cache"]
 
-# 10. Define entrypoint and default command.
+# 9. Define entrypoint and default command.
+# Interactive CLI by default. For the HTTP API:
+#   docker run -p 8000:8000 -e MODULE_FINDER_API_KEY=... module-finder module-finder-api
+EXPOSE 8000
 ENTRYPOINT ["uv", "run"]
 CMD ["module-finder"]

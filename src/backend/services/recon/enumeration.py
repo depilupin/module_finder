@@ -4,8 +4,6 @@ import re
 import subprocess
 from urllib.parse import urljoin, urlparse
 
-import requests
-
 from utils.logger import get_logger
 
 log = get_logger()
@@ -148,24 +146,31 @@ def _extract_hostnames_from_content(content, base_url=None):
     return hosts
 
 
+_MAX_DISCOVERY_BYTES = 2 * 1024 * 1024
+
+
 def _fetch_text(url, timeout=10):
+    """GET a page for host discovery (shared session/UA, NetGuard-aware, size-capped)."""
+    from utils.fetcher import session
+    from utils.net_guard import net_guard
     try:
-        response = requests.get(
-            url,
-            timeout=timeout,
-            allow_redirects=True,
-            verify=_request_verify(),
-        )
-        if response.status_code < 400:
-            return response.text
+        net_guard.wait_for_connection()
+        with session.get(url, timeout=timeout, allow_redirects=True, verify=_request_verify(), stream=True) as response:
+            if response.status_code >= 400:
+                return ""
+            raw = response.raw.read(_MAX_DISCOVERY_BYTES, decode_content=True) or b""
+            return raw.decode(response.encoding or "utf-8", errors="replace")
     except Exception:
-        pass
-    return ""
+        return ""
 
 
 def _extract_from_robots_and_sitemap(domain, base_url=None):
     discovered = set()
     root = base_url or f"https://{domain}"
+    parsed_root = urlparse(root)
+    if parsed_root.scheme and parsed_root.netloc:
+        # robots.txt / sitemap.xml / security.txt live at the origin root
+        root = f"{parsed_root.scheme}://{parsed_root.netloc}"
     for path in ("/robots.txt", "/sitemap.xml", "/.well-known/security.txt", "/security.txt"):
         candidate = normalize_url(root.rstrip("/") + path)
         if not candidate:
@@ -186,64 +191,116 @@ def _extract_from_robots_and_sitemap(domain, base_url=None):
     return discovered
 
 
+def _in_scope(host, domain_root):
+    return bool(host) and (host == domain_root or host.endswith("." + domain_root))
+
+
 def discover_additional_hosts(domain, seed_urls=None, config=None):
-    """Recursively discover related hosts from robots.txt, sitemaps, security files, and HTML/JS refs."""
+    """Breadth-first discovery of related hosts from robots.txt, sitemaps, security files, and HTML/JS refs.
+
+    Crawls at most ``discovery.max_depth`` link levels and ``discovery.max_requests``
+    pages, following only in-scope (target domain) URLs.
+    """
+    if not domain:
+        return []
+    domain_root = domain.lower().strip().lstrip(".")
+    discovery_cfg = (config or {}).get("discovery", {})
+    max_depth = int(discovery_cfg.get("max_depth", 2))
+    max_requests = int(discovery_cfg.get("max_requests", 60))
+
+    seed = []
+    for item in seed_urls or []:
+        normalized = normalize_url(item) if item else ""
+        if normalized:
+            seed.append(normalized)
+    seed += [f"https://{domain_root}", f"http://{domain_root}"]
+
     discovered = set()
-    seed = set()
-    if seed_urls:
-        for item in seed_urls:
-            if item:
-                normalized = normalize_url(item)
-                if normalized:
-                    seed.add(normalized)
-    if domain:
-        seed.add(f"https://{domain}")
-        seed.add(f"http://{domain}")
-
-    queue = list(seed)
     seen = set()
-    max_depth = int((config or {}).get("discovery", {}).get("max_depth", 2))
-    for _ in range(max_depth):
-        if not queue:
-            break
-        current = queue.pop(0)
-        if current in seen:
-            continue
-        seen.add(current)
-        parsed = urlparse(current)
-        if parsed.scheme and parsed.netloc:
-            discovered.add(_canonical_host(current))
-        content = _fetch_text(current)
-        if content:
-            hosts = _extract_hostnames_from_content(content, current)
-            discovered.update(hosts)
-            for ref in _extract_refs_from_text(content, current):
-                norm = normalize_url(ref, current)
-                if norm:
-                    discovered.add(_canonical_host(norm))
-                    if norm not in seen and norm not in queue:
-                        queue.append(norm)
-        for host in _extract_from_robots_and_sitemap(domain, current):
-            if host:
-                discovered.add(host)
-                next_url = f"https://{host}"
-                if next_url not in seen and next_url not in queue:
-                    queue.append(next_url)
+    roots_checked = set()
+    frontier = list(dict.fromkeys(seed))
+    requests_made = 0
+    for _depth in range(max_depth + 1):
+        next_frontier = []
+        for current in frontier:
+            if requests_made >= max_requests:
+                break
+            if current in seen:
+                continue
+            seen.add(current)
+            host = _canonical_host(current)
+            if not _in_scope(host, domain_root):
+                continue
+            discovered.add(host)
 
-    # Keep only valid external hostnames that are in or near the target domain.
+            content = _fetch_text(current)
+            requests_made += 1
+            if content:
+                discovered.update(_extract_hostnames_from_content(content, current))
+                for ref in _extract_refs_from_text(content, current):
+                    ref_host = _canonical_host(ref)
+                    if _in_scope(ref_host, domain_root):
+                        discovered.add(ref_host)
+                        if ref not in seen:
+                            next_frontier.append(ref)
+
+            origin = f"{urlparse(current).scheme}://{urlparse(current).netloc}"
+            if origin not in roots_checked:
+                roots_checked.add(origin)
+                requests_made += 4
+                for found in _extract_from_robots_and_sitemap(domain_root, origin):
+                    if _in_scope(found, domain_root):
+                        discovered.add(found)
+                        next_frontier.append(f"https://{found}")
+        frontier = list(dict.fromkeys(next_frontier))
+        if not frontier or requests_made >= max_requests:
+            break
+
+    # Keep only valid hostnames that are in or under the target domain.
     filtered = set()
-    domain_root = domain.lower().lstrip(".")
     for host in discovered:
         host = host.lower().rstrip(".")
-        if not host or host.startswith("."):
-            continue
-        if host == domain_root or host.endswith("." + domain_root):
+        if host and not host.startswith(".") and _in_scope(host, domain_root):
             filtered.add(host)
     return sorted(filtered)
 
 
+def _origin(url):
+    """scheme://host[:port] for a normalized URL (default ports dropped)."""
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else ""
+
+
+def _probe_alive(hosts, threads):
+    """Return the alive origins among *hosts* using httpx-toolkit."""
+    if not hosts:
+        return []
+    import tempfile
+    tmp = tempfile.NamedTemporaryFile(mode="w", delete=False, suffix="_hosts.txt")
+    try:
+        tmp.write("\n".join(hosts) + "\n")
+        tmp.close()
+        proc = subprocess.run(
+            ["httpx-toolkit", "-l", tmp.name, "-silent", "-t", str(threads), "-timeout", "10"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=600,
+        )
+        return [o for o in (_origin(normalize_url(line.strip())) for line in proc.stdout.splitlines()) if o]
+    except Exception as e:
+        log.debug(f"Alive probe for discovered hosts failed: {e}")
+        return []
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+
+
 def find_alive_subdomains(domain, output_file, config):
-    """Run subfinder piped to httpx to get alive subdomains with recursive host discovery. """
+    """Run subfinder piped to httpx to get alive subdomains with recursive host discovery.
+
+    The output file lists alive origins (scheme://host[:port]) so non-default ports
+    and http-only hosts survive into crawling and root-file checks.
+    """
     log.info(f"Targeting: {domain}")
 
     sub_t = config.get("subfinder", {}).get("threads", 10)
@@ -262,8 +319,17 @@ def find_alive_subdomains(domain, output_file, config):
     )
     subfinder_proc.stdout.close()
 
-    unique_subs = set()
-    count = 0
+    origins_by_host = {}
+
+    def _add_origin(origin):
+        host = _canonical_host(origin)
+        if not host:
+            return
+        # Prefer https when a host answers on both schemes
+        current = origins_by_host.get(host)
+        if current is None or (current.startswith("http://") and origin.startswith("https://")):
+            origins_by_host[host] = origin
+
     aborted = False
     log.info("Finding subdomains...")
     try:
@@ -271,17 +337,9 @@ def find_alive_subdomains(domain, output_file, config):
             sub_str = line.strip()
             if not sub_str:
                 continue
-            if sub_str.startswith("http://") or sub_str.startswith("https://"):
-                norm = normalize_url(sub_str)
-                host = _canonical_host(norm)
-                if host:
-                    unique_subs.add(host)
-                    count += 1
-            else:
-                host = _canonical_host(sub_str)
-                if host:
-                    unique_subs.add(host)
-                    count += 1
+            origin = _origin(normalize_url(sub_str))
+            if origin:
+                _add_origin(origin)
     except KeyboardInterrupt:
         log.warning("Ctrl+C detected! Skipping Subdomain Enumeration...")
         aborted = True
@@ -295,12 +353,16 @@ def find_alive_subdomains(domain, output_file, config):
             proc.kill()
             proc.wait()
 
-    extra_hosts = discover_additional_hosts(domain, sorted(unique_subs), config)
-    for host in extra_hosts:
-        if host not in unique_subs:
-            unique_subs.add(host)
-            count += 1
+    if not aborted:
+        extra_hosts = [h for h in discover_additional_hosts(domain, sorted(origins_by_host.values()), config)
+                       if h not in origins_by_host]
+        if extra_hosts:
+            alive_extra = _probe_alive(extra_hosts, http_t)
+            for origin in alive_extra:
+                _add_origin(origin)
+            log.info(f"Discovered {len(extra_hosts)} additional related hosts ({len(alive_extra)} alive)")
 
+    count = len(origins_by_host)
     if not aborted:
         log.info(f"Finding subdomains... (Found: {count}) - Done!")
 
@@ -308,10 +370,17 @@ def find_alive_subdomains(domain, output_file, config):
         return 0
 
     with open(output_file, "w") as f:
-        for s in sorted(unique_subs):
-            f.write(s + "\n")
+        for origin in sorted(origins_by_host.values()):
+            f.write(origin + "\n")
     log.info(f"Alive subdomains saved to {output_file}")
     return count
+
+
+_KATANA_EXCLUDED_EXTENSIONS = ",".join([
+    "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "svg", "bmp", "tif", "tiff",
+    "woff", "woff2", "ttf", "otf", "eot", "css", "mp3", "mp4", "webm", "ogg", "wav", "mov",
+    "avi", "pdf", "zip", "gz", "tgz", "rar", "7z", "exe", "dmg", "iso",
+])
 
 
 def enumerate_paths(path, output_file, config):
@@ -322,8 +391,14 @@ def enumerate_paths(path, output_file, config):
     kat_p = config.get("katana", {}).get("parallelism", 5)
     kat_d = config.get("katana", {}).get("depth", 3)
 
+    cmd = ["katana", "-list", path, "-silent", "-c", str(kat_c), "-p", str(kat_p), "-d", str(kat_d),
+           # Drop binary/style assets at the source: they never contain dependencies
+           "-ef", _KATANA_EXCLUDED_EXTENSIONS]
+    if config.get("katana", {}).get("js_crawl", True):
+        # Parse endpoints inside JS files so lazily loaded chunks and maps are found
+        cmd.append("-jc")
     process = subprocess.Popen(
-        ["katana", "-list", path, "-silent", "-c", str(kat_c), "-p", str(kat_p), "-d", str(kat_d)],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,

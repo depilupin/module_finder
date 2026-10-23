@@ -1,29 +1,28 @@
 {
   "_global_comment": "Configuration file for Module Finder v2 engine tuning. Adjust these values based on your network bandwidth and CPU capabilities.",
-  
   "subfinder": {
     "_comment": "Phase 1: Subdomain enumeration settings.",
     "threads": 10
   },
-  
   "httpx": {
     "_comment": "Phase 1: Verifying alive subdomains using httpx-toolkit.",
     "threads": 50
   },
-  
   "katana": {
     "_comment": "Phase 2: Spidering/Crawling for paths.",
     "concurrency": 10,
     "parallelism": 5,
-    "depth": 3
+    "depth": 3,
+    "_js_crawl_info": "Parse endpoints inside JS files (-jc) so lazily loaded chunks and source maps are discovered.",
+    "js_crawl": true
   },
-  
   "checker": {
     "_comment": "Phase 3: Root file discovery (package.json / package-lock.json).",
     "threads": 50,
-    "timeout": 10
+    "timeout": 10,
+    "_probe_spa_info": "Detect catch-all (SPA) hosts; their manifest hits are verified against the catch-all body instead of trusted blindly.",
+    "probe_spa": true
   },
-  
   "extractor": {
     "_comment": "Phase 4: Parallel AST Parsing and Network Downloading.",
     "_max_workers_info": "Max concurrent Python network threads downloading files.",
@@ -31,6 +30,20 @@
     "_node_pool_size_info": "Max persistent Node.js IPC daemons (Keep this <= 15 to prevent high RAM/CPU usage).",
     "node_pool_size": 15,
     "_network_timeout_info": "Timeout in seconds for all Python network requests.",
-    "network_timeout": 30
+    "network_timeout": 30,
+    "_ast_timeout_info": "Wall-clock seconds for one Python/PHP/Java AST daemon round-trip before the daemon is replaced.",
+    "ast_timeout": 30
+  },
+  "discovery": {
+    "_comment": "Related-host discovery from robots.txt, sitemaps and page links (in-scope hosts only).",
+    "max_depth": 2,
+    "max_requests": 60
+  },
+  "enrichment": {
+    "_comment": "Phase 5: registry verification and OSV correlation.",
+    "enabled": true,
+    "cache_ttl_days": 7,
+    "_deep_search_info": "Also look up PHP namespaces and Java class imports (slower; results are low-confidence).",
+    "deep_search": false
   }
 }

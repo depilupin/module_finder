@@ -199,8 +199,9 @@ class TestOrchestratorRouting:
             ("http://x/wp-includes/version.php",       "wp"),
             ("http://x/wp-content/plugins/ak/readme.txt","wp"),
         ]
-        # Repeat enough to hit 50
-        all_urls = (url_types * 4)[:50]
+        # Repeat enough to hit 50; distinct hosts so URL de-duplication keeps every one
+        all_urls = [(u.replace("http://x/", f"http://x{i // len(url_types)}/"), kind)
+                    for i, (u, kind) in enumerate((url_types * 4)[:50])]
         path_file.write_text("\n".join(u for u, _ in all_urls) + "\n")
 
         mock_js     = MagicMock(); mock_js.execute.return_value = {"success": True}

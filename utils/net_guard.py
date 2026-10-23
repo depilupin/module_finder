@@ -42,11 +42,13 @@ def _is_connected() -> bool:
     except OSError:
         pass
 
-    # Stage 2: System DNS resolution (works through corporate DNS proxies)
+    # Stage 2: resolve and connect through system DNS (works with corporate DNS
+    # proxies). A bare getaddrinfo() can be answered from a local cache while the
+    # uplink is down, so a TCP connect is required to prove connectivity.
     try:
-        res = socket.getaddrinfo(_STAGE2_DOMAIN, 443)
-        if res:
-            return True
+        sock = socket.create_connection((_STAGE2_DOMAIN, 443), timeout=_PROBE_TIMEOUT)
+        sock.close()
+        return True
     except (socket.gaierror, OSError):
         pass
 
@@ -146,15 +148,18 @@ class _NetGuard:
         """
         # Immediate probe on startup (runs in the background thread, not the
         # caller's thread, so start() returns instantly).
-        now_online = _is_connected()
-        if not now_online:
-            self._online.clear()
-            if self._on_down:
-                try:
-                    self._on_down()
-                except Exception:
-                    pass
-        was_online = now_online
+        #
+        # If the public probe targets are unreachable from the very start, this
+        # is most likely an isolated/internal engagement network rather than a
+        # transient outage. Pausing would block the scan forever, so the guard
+        # stays passive for this run instead of gating requests.
+        if not _is_connected():
+            log.warning(
+                "Public connectivity probes failed at startup — NetGuard disabled "
+                "for this run (internal network?). Requests will not be paused."
+            )
+            return
+        was_online = True
 
         while self._running:
             time.sleep(POLL_INTERVAL)

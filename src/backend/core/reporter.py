@@ -3,12 +3,21 @@ import os
 import re
 
 from utils.logger import get_logger
+from src.backend.core.risk import risk_score, risk_reason, risk_tier, is_private_finding
 
 log = get_logger()
 
 
-def _normalise_package_name(value):
-    """Return a canonical package identifier for filtering and output generation."""
+_NPM_TYPES = {"js", "source", "map", "har", "package_json", "package_lock"}
+
+
+def _normalise_package_name(value, entry_type=None):
+    """Return a canonical package identifier for filtering and output generation.
+
+    Normalisation is ecosystem-aware: npm specifiers are reduced to their package
+    root, while Composer "vendor/package" and Maven "group:artifact" coordinates
+    are preserved intact.
+    """
     if value is None:
         return ""
 
@@ -16,6 +25,18 @@ def _normalise_package_name(value):
     if not name:
         return ""
 
+    if entry_type == "php_package":
+        return name.lower() if "/" in name and "\\" not in name else name
+    if entry_type == "java_package":
+        return name
+    if entry_type == "python_package":
+        return name.split("[", 1)[0].strip()
+    if entry_type in ("wp_plugin", "wp_theme", "wp_core"):
+        return name.lower()
+    if entry_type == "php_local_file":
+        return name
+
+    # npm (and legacy untyped entries)
     name = name.split("#", 1)[0].strip()
     if name.startswith("npm:"):
         name = name[4:]
@@ -28,34 +49,36 @@ def _normalise_package_name(value):
         return ""
 
     name = name.replace("\\", "/")
+    if "?" in name:
+        name = name.split("?", 1)[0]
     if name.startswith("@"):
         if "/" in name:
             scoped = name.split("/", 2)
-            return f"{scoped[0]}/{scoped[1]}".lower() if len(scoped) >= 2 and scoped[0] and scoped[1] else ""
+            return f"{scoped[0]}/{scoped[1]}" if len(scoped) >= 2 and scoped[0] and scoped[1] else ""
         return ""
 
     if "/" in name:
         # Strip subpaths like "package/dist/index.js" -> "package"
         name = name.split("/", 1)[0]
-    if "?" in name:
-        name = name.split("?", 1)[0]
-    if ":" in name and not name.startswith(("http://", "https://")):
-        if name.count(":") == 1:
-            name = name.split(":", 1)[1]
-
-    return name.strip().lower()
+    return name.strip()
 
 
-def _is_valid_lookup_name(name):
-    """Package names are filtered to lowercase and may include npm scope prefixes."""
-    name = _normalise_package_name(name)
-    if not name or len(name) <= 2:
+_LOOKUP_NAME_PATTERNS = {
+    "php_package": re.compile(r"[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*|[A-Za-z_][\w\\]*", re.I),
+    "java_package": re.compile(r"[\w.-]+(:[\w.-]+)?"),
+    "python_package": re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"),
+    "php_local_file": re.compile(r".+"),
+}
+_NPM_LOOKUP_RE = re.compile(r"(@[a-z0-9._~-]+/[a-z0-9._~-]+|[a-z0-9][a-z0-9._~-]*)", re.I)
+
+
+def _is_valid_lookup_name(name, entry_type=None):
+    """True for names that are plausible registry identifiers in their ecosystem."""
+    name = _normalise_package_name(name, entry_type)
+    if not name or name.isdigit():
         return False
-    if name.isdigit():
-        return False
-    if not re.fullmatch(r"(@[a-z0-9._-]+/[a-z0-9._-]+|[a-z0-9][a-z0-9._-]*)", name):
-        return False
-    return True
+    pattern = _LOOKUP_NAME_PATTERNS.get(entry_type, _NPM_LOOKUP_RE)
+    return bool(pattern.fullmatch(name))
 
 
 def _dedupe_entries(entries):
@@ -80,7 +103,7 @@ def _dedupe_entries(entries):
     for entry in entries:
         if not entry:
             continue
-        dep = _normalise_package_name(entry.get("dependency"))
+        dep = _normalise_package_name(entry.get("dependency"), entry.get("type"))
         key = (
             entry.get("type"),
             dep or "",
@@ -135,12 +158,10 @@ def _build_private_entries(entries):
     seen = set()
     private_entries = []
     for entry in entries:
-        if not entry:
+        if not entry or not is_private_finding(entry):
             continue
-        if entry.get("isPublic", True):
-            continue
-        package_name = _normalise_package_name(entry.get("dependency"))
-        if not _is_valid_lookup_name(package_name):
+        package_name = _normalise_package_name(entry.get("dependency"), entry.get("type"))
+        if not _is_valid_lookup_name(package_name, entry.get("type")):
             continue
         endpoints = _normalise_evidence(entry.get("sourceEndpoints"))
         if not endpoints:
@@ -205,55 +226,23 @@ def _normalise_evidence(value):
     return [text] if text else []
 
 
-def _risk_score(classification, is_public=True):
-    """Return a coarse numeric score used by dashboards and triage heuristics."""
-    risk = (classification or "").upper()
-    if risk in {"PUBLIC", "KNOWN_PUBLIC"}:
-        return 0
-    if risk == "STDLIB_OR_LOCAL":
-        return 15
-    if risk == "UNCLAIMED_PUBLIC":
-        return 75
-    if risk == "SCOPED_PRIVATE_CLAIMED_ORG":
-        return 80
-    if risk == "SCOPED_PRIVATE_UNCLAIMED_ORG":
-        return 90
-    if is_public is False:
-        return 60
-    return 0
+_risk_score = risk_score
+_risk_reason = risk_reason
+_risk_tier = risk_tier
 
 
-def _risk_reason(classification, is_public=True):
-    """Return a human-readable explanation for the chosen classification."""
-    risk = (classification or "").upper()
-    if risk == "PUBLIC":
-        return "public package confirmed in canonical registry"
-    if risk == "STDLIB_OR_LOCAL":
-        return "stdlib/local module or private local include"
-    if risk == "UNCLAIMED_PUBLIC":
-        return "package exists publicly but ownership does not match expected private scope"
-    if risk == "SCOPED_PRIVATE_CLAIMED_ORG":
-        return "private scoped package claimed by org; namespace ownership mismatch"
-    if risk == "SCOPED_PRIVATE_UNCLAIMED_ORG":
-        return "private scoped package unclaimed in public registry; high confusion risk"
-    if is_public is False:
-        return "private or non-public dependency detected"
-    return "default public classification"
+def _default_classification(entry):
+    is_public = entry.get("isPublic", True)
+    if is_public is None:
+        return "UNVERIFIED"
+    return "PUBLIC" if is_public else "UNCLAIMED_PUBLIC"
 
 
-def _risk_tier(score):
-    """Convert a numeric score into a simple triage tier."""
-    try:
-        score = int(score)
-    except (TypeError, ValueError):
-        return "LOW"
-    if score >= 90:
-        return "CRITICAL"
-    if score >= 75:
-        return "HIGH"
-    if score >= 40:
-        return "MEDIUM"
-    return "LOW"
+def _write_json_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
 
 
 def _build_public_package_rows(entries):
@@ -265,8 +254,9 @@ def _build_public_package_rows(entries):
         "package_json": "npm",
         "package_lock": "npm",
         "source": "npm",
+        "har": "npm",
         "php_package": "packagist",
-        "php_local_file": "packagist",
+        "php_local_file": "local",
         "python_package": "pypi",
         "java_package": "maven",
         "wp_core": "wordpress",
@@ -279,10 +269,10 @@ def _build_public_package_rows(entries):
             continue
         if entry.get("isPublic", True) is not True:
             continue
-        package_name = _normalise_package_name(entry.get("dependency"))
-        if not _is_valid_lookup_name(package_name):
-            continue
         entry_type = entry.get("type")
+        package_name = _normalise_package_name(entry.get("dependency"), entry_type)
+        if not _is_valid_lookup_name(package_name, entry_type):
+            continue
         ecosystem = ecosystem_map.get(entry_type, "unknown")
         version = str(entry.get("version", "") or "").strip()
         key = (package_name, ecosystem, version)
@@ -302,7 +292,7 @@ def _build_public_package_rows(entries):
         if entry.get("versionSource") and entry["versionSource"] not in evidence:
             evidence.append(entry["versionSource"])
 
-        classification = entry.get("classification") or entry.get("confusionRisk") or ("PUBLIC" if entry.get("isPublic", True) else "UNCLAIMED_PUBLIC")
+        classification = entry.get("classification") or entry.get("confusionRisk") or _default_classification(entry)
         risk_score = entry.get("riskScore", _risk_score(classification, entry.get("isPublic", True)))
         risk_reason = entry.get("riskReason") or _risk_reason(classification, entry.get("isPublic", True))
         risk_tier = entry.get("riskTier") or _risk_tier(risk_score)
@@ -376,7 +366,7 @@ def generate_report(output_dir, result_file):
         if key is None:
             log.warning(f"Skipped result entry with unknown type '{entry_type}' — check parser output.")
             continue
-        normalized_dependency = _normalise_package_name(entry.get("dependency"))
+        normalized_dependency = _normalise_package_name(entry.get("dependency"), entry_type)
         bucket_entry = {
             "filename": entry.get("filename", ""),
             "sourceEndpoint": entry.get("sourceEndpoint") or entry.get("filename", ""),
@@ -385,7 +375,7 @@ def generate_report(output_dir, result_file):
             "normalizedDependency": normalized_dependency or entry.get("normalizedDependency") or entry.get("dependency", ""),
             "version": entry.get("version", ""),
             "isPublic": entry.get("isPublic", True),
-            "confusionRisk": entry.get("confusionRisk", "PUBLIC" if entry.get("isPublic", True) else "UNCLAIMED_PUBLIC"),
+            "confusionRisk": entry.get("confusionRisk") or _default_classification(entry),
             "vulnerabilities": entry.get("vulnerabilities", []),
         }
         for field in ("classification", "versionSource", "confidence", "runtimeObserved", "evidence", "source", "sourceEndpoint", "sourceEndpoints", "riskScore", "riskReason", "riskTier", "riskSummary", "normalizedDependency"):
@@ -406,25 +396,18 @@ def generate_report(output_dir, result_file):
         grouped[key].append(bucket_entry)
 
     json_path = os.path.join(output_dir, "scan_result.json")
-    tmp_json = json_path + ".tmp"
-    with open(tmp_json, "w") as f:
-        json.dump(grouped, f, indent=2)
-    os.replace(tmp_json, json_path)
+    _write_json_atomic(json_path, grouped)
 
     private_entries = _build_private_entries(entries)
     private_path = os.path.join(output_dir, "private.json")
-    tmp_private = private_path + ".tmp"
-    with open(tmp_private, "w", encoding="utf-8") as f:
-        json.dump(private_entries, f, indent=2)
-    os.replace(tmp_private, private_path)
+    _write_json_atomic(private_path, private_entries)
 
     private_jsonl_path = initialize_private_jsonl(output_dir)
     append_private_jsonl(output_dir, entries)
 
     public_rows = _build_public_package_rows(entries)
     public_path = os.path.join(output_dir, "public_packages.json")
-    with open(public_path, "w") as f:
-        json.dump(public_rows, f, indent=2)
+    _write_json_atomic(public_path, public_rows)
 
     return {
         "total": sum(len(v) for v in grouped.values()),

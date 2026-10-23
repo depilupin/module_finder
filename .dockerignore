@@ -11,6 +11,9 @@ __pycache__
 .coverage
 htmlcov
 
+# Local secrets (pass them with `docker run --env-file .env`)
+.env
+
 # Host output and runtime cache
 output/
 .cache/

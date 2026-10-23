@@ -336,7 +336,7 @@ class TestRetryBehavior:
 
     @patch("src.backend.core.registry_resolver.registry_check", return_value=None)
     @patch("src.backend.core.registry_resolver.time")
-    def test_exhausted_retries_defaults_to_true(self, mock_time, mock_check, tmp_path):
+    def test_exhausted_retries_marks_unverified_and_is_not_cached(self, mock_time, mock_check, tmp_path):
         mock_time.monotonic.return_value = 1000.0
         mock_time.sleep = MagicMock()
 
@@ -350,8 +350,13 @@ class TestRetryBehavior:
         resolver.enrich(str(rf))
 
         result = _read_jsonl(rf)
-        assert result[0]["isPublic"] is True  # optimistic default
+        # Inconclusive lookups are neither public nor private, and must not be
+        # cached — otherwise a transient outage would hide findings for days.
+        assert result[0]["isPublic"] is None
+        assert result[0]["confusionRisk"] == "UNVERIFIED"
         assert mock_check.call_count == 4  # initial + 3 retries
+        assert resolver.cache.get("npm", "flaky-pkg") is None
+        assert (tmp_path / "private.jsonl").read_text() == ""
 
 
 # ─── Deduplication ────────────────────────────────────────────────────────
@@ -531,8 +536,9 @@ class TestDependencyConfusionTriage:
         _write_jsonl(rf, entries)
 
         resolver = _make_resolver(tmp_path)
-        # Package check returns 404, Scope check returns 404
-        with patch.object(resolver, "_check_with_backoff", side_effect=[False, False]):
+        # Package check returns 404, scope is unclaimed (no org, user, or packages)
+        with patch.object(resolver, "_check_with_backoff", return_value=False), \
+                patch.object(resolver, "_check_npm_scope", return_value=False):
             resolver.enrich(str(rf))
 
         result = _read_jsonl(rf)
@@ -548,8 +554,9 @@ class TestDependencyConfusionTriage:
         _write_jsonl(rf, entries)
 
         resolver = _make_resolver(tmp_path)
-        # Package check returns 404 (False), Scope check returns 200 (True)
-        with patch.object(resolver, "_check_with_backoff", side_effect=[False, True]):
+        # Package check returns 404 (False), scope is claimed (True)
+        with patch.object(resolver, "_check_with_backoff", return_value=False), \
+                patch.object(resolver, "_check_npm_scope", return_value=True):
             resolver.enrich(str(rf))
 
         result = _read_jsonl(rf)

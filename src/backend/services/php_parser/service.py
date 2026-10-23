@@ -1,22 +1,43 @@
 import os
+import re
 import json
 import base64
-import time
 import subprocess
-import queue
-import threading
 from src.backend.services.base import BaseService
 from src.backend.core.registry import ServiceRegistry
 from src.backend.core.ipc_pool import IPCPool
 from utils.fetcher import in_memory_fetch
+from utils.patterns import url_basename
 from utils.logger import get_logger
 
 log = get_logger()
 
+_COMPOSER_NAME_RE = re.compile(r"[a-z0-9]([_.-]?[a-z0-9]+)*/[a-z0-9](([_.]|-{1,2})?[a-z0-9]+)*", re.IGNORECASE)
+
+
+def _is_composer_package(name):
+    """True for vendor/package names; False for platform packages (php, ext-*, lib-*, composer-*)."""
+    return isinstance(name, str) and bool(_COMPOSER_NAME_RE.fullmatch(name))
+
+
+def _has_private_repository(repositories):
+    if isinstance(repositories, dict):
+        repositories = list(repositories.values())
+    if not isinstance(repositories, list):
+        return False
+    for repo in repositories:
+        if isinstance(repo, dict) and repo.get("type") in ("composer", "vcs", "git", "path", "artifact", "package"):
+            if "packagist.org" not in str(repo.get("url", "")):
+                return True
+    return False
+
 class PHPParserService(BaseService):
     def initialize(self, config: dict):
         self.config = config
+        self.pool = None
         pool_size = config.get("extractor", {}).get("php_pool_size", 5)
+        self.ast_timeout = config.get("extractor", {}).get("ast_timeout", 30)
+        self.network_timeout = config.get("extractor", {}).get("network_timeout", 30)
         daemon_script = os.path.join(os.path.dirname(__file__), "daemon.php")
         
         # Verify php is installed
@@ -33,7 +54,8 @@ class PHPParserService(BaseService):
             try:
                 log.info("Installing nikic/php-parser via Composer...")
                 subprocess.run(
-                    ["php", "composer.phar", "require", "nikic/php-parser", "--prefer-source"],
+                    # Install exactly what composer.lock pins; dist archives need no git.
+                    ["php", "composer.phar", "install", "--no-interaction", "--prefer-dist", "--no-dev"],
                     cwd=os.path.dirname(__file__),
                     check=True,
                     stdout=subprocess.DEVNULL
@@ -54,142 +76,98 @@ class PHPParserService(BaseService):
         url = payload.get("url")
         result_file = payload.get("result_file")
         file_lock = payload.get("file_lock")
+        name = url_basename(url)
 
-        if url.endswith(".php"):
-            self._parse_php_ast(url, result_file, file_lock)
-        elif url.endswith("composer.json"):
-            self._parse_composer_json(url, result_file, file_lock)
-        elif url.endswith("composer.lock"):
-            self._parse_composer_lock(url, result_file, file_lock)
-            
+        try:
+            if name.lower().endswith(".php"):
+                self._parse_php_ast(url, result_file, file_lock)
+            elif name == "composer.json":
+                self._parse_composer_json(url, result_file, file_lock)
+            elif name == "composer.lock":
+                self._parse_composer_lock(url, result_file, file_lock)
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
         return {"success": True}
+
+    @staticmethod
+    def _write(buffer, result_file, file_lock):
+        if not buffer:
+            return
+        if file_lock:
+            with file_lock:
+                with open(result_file, "a") as f:
+                    f.writelines(buffer)
+        else:
+            with open(result_file, "a") as f:
+                f.writelines(buffer)
 
     def _parse_php_ast(self, url, result_file, file_lock):
         if not self.pool: return
-        data = in_memory_fetch(url, as_json=False, silent=True)
-        if not data: return
-        
-        proc = self.pool.acquire()
-        # BUG-01/03 FIX: Use a `released` flag so the finally block always
-        # returns the process to the pool exactly once regardless of the
-        # code path (normal, timeout, or unexpected exception).
-        released = False
-        try:
-            chunk_size = 1024 * 32
-            b64 = base64.b64encode(data.encode('utf-8')).decode('utf-8')
-            for i in range(0, len(b64), chunk_size):
-                chunk = b64[i:i+chunk_size]
-                proc.stdin.write(f"CHUNK|{url}|{chunk}\n")
-            proc.stdin.write(f"EXECUTE|{url}\n")
-            proc.stdin.flush()
-
-            q = queue.Queue()
-            def _reader():
-                try:
-                    while True:
-                        line = proc.stdout.readline()
-                        if not line:
-                            q.put(None)
-                            break
-                        q.put(line)
-                        if line.strip() == "IPC_DONE":
-                            break
-                except Exception:
-                    pass
-
-            t = threading.Thread(target=_reader, daemon=True)
-            t.start()
-
-            buffer = []
-            timed_out = False
-            deadline = time.time() + 10
-            while True:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                
-                try:
-                    line = q.get(timeout=remaining)
-                except queue.Empty:
-                    timed_out = True
-                    break
-                    
-                if line is None:
-                    break
-                line = line.strip()
-                if line == "IPC_DONE":
-                    break
-                if line.startswith("{"):
-                    buffer.append(line + "\n")
-
-            if timed_out:
-                released = True
-                self.pool.recreate(proc)
-                return
-
-            if buffer and file_lock:
-                with file_lock:
-                    with open(result_file, "a") as f:
-                        f.writelines(buffer)
-                        
-            if proc.poll() is not None:
-                released = True
-                self.pool.recreate(proc)
-            else:
-                released = True
-                self.pool.release(proc)
-        except Exception as e:
-            log.error(f"PHP AST error on {url}: {e}")
-        finally:
-            if not released:
-                self.pool.recreate(proc)
+        data = in_memory_fetch(url, as_json=False, silent=True, timeout=self.network_timeout)
+        # A web server executes .php files, so a fetched page without a PHP open
+        # tag is rendered output, not source — nothing to parse.
+        if not data or "<?" not in data: return
+        b64 = base64.b64encode(data.encode('utf-8', errors='replace')).decode('ascii')
+        lines = self.pool.request(url, b64, timeout=self.ast_timeout, chunk_size=1024 * 1024,
+                                  line_filter=lambda ln: ln.startswith("{"))
+        self._write([ln + "\n" for ln in lines], result_file, file_lock)
 
     def _parse_composer_json(self, url, result_file, file_lock):
-        data = in_memory_fetch(url, as_json=True, silent=True)
+        data = in_memory_fetch(url, as_json=True, silent=True, timeout=self.network_timeout)
         if not data or not isinstance(data, dict): return
-        
+
+        evidence = ["COMPOSER_JSON"]
+        if _has_private_repository(data.get("repositories")):
+            evidence.append("NON_PUBLIC_REPOSITORY")
+
         seen = set()
         buffer = []
         for section in ["require", "require-dev"]:
             deps = data.get(section, {})
-            if isinstance(deps, dict):
-                for pkg, ver in deps.items():
-                    if pkg not in seen:
-                        seen.add(pkg)
-                        buffer.append(json.dumps({
-                            "type": "php_package", "filename": url, "sourceEndpoint": url,
-                            "dependency": pkg, "version": ver, "evidence": ["COMPOSER_JSON"],
-                        }) + "\n")
-                        
-        if buffer and file_lock:
-            with file_lock:
-                with open(result_file, "a") as f:
-                    f.writelines(buffer)
+            if not isinstance(deps, dict):
+                continue
+            for pkg, ver in deps.items():
+                if not _is_composer_package(pkg) or pkg.lower() in seen:
+                    continue
+                seen.add(pkg.lower())
+                buffer.append(json.dumps({
+                    "type": "php_package", "filename": url, "sourceEndpoint": url,
+                    "dependency": pkg, "version": ver if isinstance(ver, str) else "",
+                    "evidence": list(evidence),
+                }) + "\n")
+
+        self._write(buffer, result_file, file_lock)
 
     def _parse_composer_lock(self, url, result_file, file_lock):
-        data = in_memory_fetch(url, as_json=True, silent=True)
+        data = in_memory_fetch(url, as_json=True, silent=True, timeout=self.network_timeout)
         if not data or not isinstance(data, dict): return
-        
+
         seen = set()
         buffer = []
         for section in ["packages", "packages-dev"]:
             pkgs = data.get(section, [])
-            if isinstance(pkgs, list):
-                for pkg in pkgs:
-                    name = pkg.get("name")
-                    ver = pkg.get("version", "")
-                    if name and name not in seen:
-                        seen.add(name)
-                        buffer.append(json.dumps({
-                            "type": "php_package", "filename": url, "sourceEndpoint": url,
-                            "dependency": name, "version": ver, "evidence": ["COMPOSER_LOCK"],
-                        }) + "\n")
+            if not isinstance(pkgs, list):
+                continue
+            for pkg in pkgs:
+                if not isinstance(pkg, dict):
+                    continue
+                name = pkg.get("name")
+                ver = pkg.get("version", "")
+                dist = pkg.get("dist") or {}
+                if not _is_composer_package(name) or (isinstance(dist, dict) and dist.get("type") == "path"):
+                    continue
+                key = (name.lower(), ver)
+                if key in seen:
+                    continue
+                seen.add(key)
+                buffer.append(json.dumps({
+                    "type": "php_package", "filename": url, "sourceEndpoint": url,
+                    "dependency": name, "version": ver if isinstance(ver, str) else "",
+                    "evidence": ["COMPOSER_LOCK"],
+                }) + "\n")
 
-        if buffer and file_lock:
-            with file_lock:
-                with open(result_file, "a") as f:
-                    f.writelines(buffer)
+        self._write(buffer, result_file, file_lock)
 
     def cleanup(self):
         if hasattr(self, 'pool') and self.pool:

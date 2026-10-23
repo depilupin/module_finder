@@ -22,6 +22,10 @@ from utils.net_guard import net_guard
 from src.backend.core.config import load_config
 from src.backend.core.orchestrator import run_pipeline
 from src.backend.core.reporter import generate_report
+from src.backend.core.risk import (
+    TAKEOVER_CLASSES, SCOPED_PRIVATE_CLAIMED_ORG, SCOPED_PRIVATE_UNCLAIMED_ORG, UNCLAIMED_PUBLIC,
+    is_private_finding,
+)
 
 console = Console()
 
@@ -65,6 +69,8 @@ def display_report_table(stats):
 
         total_public = 0
         total_private = 0
+        total_other = 0
+        total_claimed_scope = 0
         total_crit_high = 0
         total_vulns = 0
         all_unique_names = set()
@@ -82,7 +88,8 @@ def display_report_table(stats):
         table.add_column("Unique Deps", style="white", justify="right", width=13)
         table.add_column("Public", style="green", justify="right", width=10)
         table.add_column("Private", style="blue", justify="right", width=10)
-        table.add_column("Hijack Risk (Crit/High)", style="bold magenta", justify="right", width=24)
+        table.add_column("Local/Unverified", style="dim", justify="right", width=16)
+        table.add_column("Takeover Risk", style="bold magenta", justify="right", width=14)
         table.add_column("Vulnerabilities", style="bold yellow", justify="right", width=16)
 
         for key, val in report_data.items():
@@ -90,32 +97,34 @@ def display_report_table(stats):
                 unique_set = {item["dependency"] for item in val if item.get("dependency")}
                 all_unique_names.update(unique_set)
                 unique_deps = len(unique_set)
-                pub = sum(1 for item in val if item.get("isPublic", True))
-                priv = len(val) - pub
-                crit_high = sum(
-                    1 for item in val
-                    if item.get("riskTier") in ("HIGH", "CRITICAL")
-                    or item.get("confusionRisk") in ("UNCLAIMED_PUBLIC", "SCOPED_PRIVATE_UNCLAIMED_ORG", "SCOPED_PRIVATE_CLAIMED_ORG")
-                )
+                pub = sum(1 for item in val if item.get("isPublic", True) is True)
+                priv = sum(1 for item in val if is_private_finding(item))
+                other = len(val) - pub - priv
+                takeover = [item for item in val
+                            if (item.get("classification") or item.get("confusionRisk")) in TAKEOVER_CLASSES]
+                crit_high = len(takeover)
                 vuln_count = sum(len(item.get("vulnerabilities", [])) for item in val)
 
                 total_public += pub
                 total_private += priv
+                total_other += other
+                total_claimed_scope += sum(
+                    1 for item in val
+                    if (item.get("classification") or item.get("confusionRisk")) == SCOPED_PRIVATE_CLAIMED_ORG
+                )
                 total_crit_high += crit_high
                 total_vulns += vuln_count
 
-                # Collect high risk items for dedicated alert cards
+                # Collect takeover vectors for the dedicated alert table
+                hijack_risks.extend(takeover)
                 for item in val:
-                    risk = item.get("riskTier") or item.get("confusionRisk")
-                    if risk in ("HIGH", "CRITICAL", "UNCLAIMED_PUBLIC", "SCOPED_PRIVATE_UNCLAIMED_ORG", "SCOPED_PRIVATE_CLAIMED_ORG"):
-                        hijack_risks.append(item)
                     for v in item.get("vulnerabilities", []):
                         vuln_items.append((item, v))
 
                 crit_high_str = f"[bold red]{crit_high}[/bold red]" if crit_high > 0 else "[dim green]0[/dim green]"
                 vuln_str = f"[bold red]{vuln_count}[/bold red]" if vuln_count > 0 else "[dim green]0[/dim green]"
 
-                table.add_row(category_names.get(key, key), str(unique_deps), str(pub), str(priv), crit_high_str, vuln_str)
+                table.add_row(category_names.get(key, key), str(unique_deps), str(pub), str(priv), str(other), crit_high_str, vuln_str)
                 
         table.add_section()
         crit_high_total_str = f"[bold red]{total_crit_high}[/bold red]" if total_crit_high > 0 else "[green]0[/green]"
@@ -125,6 +134,7 @@ def display_report_table(stats):
             str(len(all_unique_names)),
             f"[bold green]{total_public}[/bold green]",
             f"[bold blue]{total_private}[/bold blue]",
+            f"[dim]{total_other}[/dim]",
             crit_high_total_str,
             vuln_total_str,
             style="bold yellow"
@@ -136,7 +146,7 @@ def display_report_table(stats):
         priv_pct = f"{(total_private / max(total_entries, 1)) * 100:.1f}%"
 
         card1 = Panel(f"[bold cyan]{len(all_unique_names)}[/bold cyan]\n[dim]Total Unique[/dim]", title="[bold]Dependencies[/bold]", border_style="cyan")
-        card2 = Panel(f"[bold green]{total_public}[/bold green]\n[dim]{pub_pct} of total[/dim]", title="[bold]Public / Stdlib[/bold]", border_style="green")
+        card2 = Panel(f"[bold green]{total_public}[/bold green]\n[dim]{pub_pct} of total[/dim]", title="[bold]Public[/bold]", border_style="green")
         card3 = Panel(f"[bold blue]{total_private}[/bold blue]\n[dim]{priv_pct} of total[/dim]", title="[bold]Private / Scoped[/bold]", border_style="blue")
         
         hijack_style = "bold red" if total_crit_high > 0 else "dim green"
@@ -166,20 +176,33 @@ def display_report_table(stats):
             alert_table.add_column("Category", style="cyan", width=18)
             alert_table.add_column("Discovered In", style="white", width=42)
 
+            risk_labels = {
+                SCOPED_PRIVATE_UNCLAIMED_ORG: "Unclaimed Package + Scope",
+                UNCLAIMED_PUBLIC: "Unclaimed Package Name",
+            }
+            tier_styles = {"CRITICAL": "bold red", "HIGH": "bold magenta"}
             seen_risks = set()
             for item in hijack_risks:
                 pkg = item.get("normalizedDependency") or item.get("dependency", "")
-                if pkg in seen_risks:
+                key = (item.get("type"), pkg)
+                if key in seen_risks:
                     continue
-                seen_risks.add(pkg)
-                risk = item.get("confusionRisk", "")
-                risk_label = "[bold red]CRITICAL: Unclaimed Public[/bold red]" if risk == "UNCLAIMED_PUBLIC" else "[bold magenta]HIGH: Unclaimed Org Scope[/bold magenta]"
+                seen_risks.add(key)
+                risk = item.get("classification") or item.get("confusionRisk", "")
+                tier = item.get("riskTier", "HIGH")
+                style = tier_styles.get(tier, "yellow")
+                risk_label = f"[{style}]{tier}: {risk_labels.get(risk, risk)}[/{style}]"
                 alert_table.add_row(pkg, risk_label, item.get("type", "unknown"), item.get("filename", "")[:40])
 
             console.print(alert_table)
             console.print(
                 "[bold red][!] ACTION REQUIRED:[/bold red] The packages above do not exist on the public registry. "
                 "Attackers can register these public package names to execute arbitrary code upon installation!\n"
+            )
+        if total_claimed_scope:
+            console.print(
+                f"[yellow][!] {total_claimed_scope} private scoped package(s) use a scope that is already claimed on "
+                "npm — confirm the scope owner is the target organisation (see private.json).[/yellow]\n"
             )
 
         # ── Dedicated OSV.dev Correlated Vulnerabilities Table ───────────
@@ -315,12 +338,17 @@ def main():
             if counts["python"] > 0: _rich_tasks["python"] = _progress.add_task("[yellow]Parsing Python (AST & reqs)...", total=counts["python"])
             if counts["java"] > 0: _rich_tasks["java"] = _progress.add_task("[orange3]Parsing Java (AST & maven)...",  total=counts["java"])
             if counts["wp"] > 0:   _rich_tasks["wp"]   = _progress.add_task("[bright_cyan]Parsing WordPress (AST & plugin)...", total=counts["wp"])
+            if counts.get("har", 0) > 0: _rich_tasks["har"] = _progress.add_task("[green]Parsing HAR captures...", total=counts["har"])
 
         def on_parsing_progress(task_type, advance):
-            if task_type == "map_total":
-                if "map" not in _rich_tasks:
-                    _rich_tasks["map"] = _progress.add_task("[magenta]Parsing JS Maps...", total=0)
-                _progress.update(_rich_tasks["map"], total=_progress.tasks[_rich_tasks["map"]].total + advance)
+            if task_type.endswith("_total"):
+                # Dynamically discovered work (source maps, lazily loaded JS chunks)
+                cat = task_type[:-len("_total")]
+                labels = {"map": "[magenta]Parsing JS Maps...", "js": "[cyan]Parsing JS Bundles..."}
+                if cat not in _rich_tasks:
+                    _rich_tasks[cat] = _progress.add_task(labels.get(cat, f"Parsing {cat}..."), total=0)
+                task = next(t for t in _progress.tasks if t.id == _rich_tasks[cat])
+                _progress.update(_rich_tasks[cat], total=(task.total or 0) + advance)
             elif task_type in _rich_tasks:
                 _progress.update(_rich_tasks[task_type], advance=advance)
 

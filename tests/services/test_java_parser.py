@@ -103,12 +103,13 @@ class TestPomXml:
             java_srv, "in_memory_fetch",
             return_value="<project><dependencies><dep>UNCLOSED",
         )
-        with pytest.raises(ValueError, match="Invalid Maven POM XML"):
-            fresh_service.execute({
-                "url": "http://x/pom.xml",
-                "result_file": str(result_file),
-                "file_lock": lock,
-            })
+        result = fresh_service.execute({
+            "url": "http://x/pom.xml",
+            "result_file": str(result_file),
+            "file_lock": lock,
+        })
+        assert result["success"] is False
+        assert "Invalid Maven POM XML" in result["error"]
         assert read_results(result_file) == []
 
     def test_no_duplicates(self, fresh_service, mocker, result_file, lock):
