@@ -74,6 +74,21 @@ def risk_tier(score):
     return "LOW"
 
 
+def tier_bucket(entry):
+    """Map an entry to one of the five summary.by_tier buckets.
+
+    risk_tier() alone only distinguishes LOW/MEDIUM/HIGH/CRITICAL; "info" further
+    separates genuinely benign entries (confirmed public, stdlib/local) from the
+    rest of the LOW tier (unverified lookups, weak-evidence near-misses), which
+    still deserve a human glance even though they score low.
+    """
+    classification = (entry.get("classification") or entry.get("confusionRisk") or "").upper()
+    if classification in (PUBLIC, "KNOWN_PUBLIC", STDLIB_OR_LOCAL):
+        return "info"
+    tier = entry.get("riskTier") or risk_tier(entry.get("riskScore"))
+    return tier.lower()
+
+
 def is_private_finding(entry):
     """True when an enriched entry should be listed as a private/confusable package."""
     if entry.get("isPublic", True) is not False:

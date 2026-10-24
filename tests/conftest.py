@@ -23,6 +23,15 @@ require_java = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _disable_target_guard_by_default(monkeypatch):
+    """Most tests fetch mocked or local-loopback addresses and don't exercise the
+    SSRF guard (utils/target_guard.py) on purpose. Disabling it here keeps the
+    suite hermetic (no real DNS lookups) and fast. The guard itself is exercised
+    explicitly in tests/core/test_target_guard.py, which re-enables it."""
+    monkeypatch.setenv("MODULE_FINDER_ALLOW_PRIVATE_TARGETS", "true")
+
+
 @pytest.fixture(scope="session")
 def base_config():
     return {

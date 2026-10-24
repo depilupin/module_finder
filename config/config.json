@@ -2,11 +2,15 @@
   "_global_comment": "Configuration file for Module Finder v2 engine tuning. Adjust these values based on your network bandwidth and CPU capabilities.",
   "subfinder": {
     "_comment": "Phase 1: Subdomain enumeration settings.",
-    "threads": 10
+    "threads": 10,
+    "_max_time_minutes_info": "Hard cap (subfinder -max-time) so a stuck enumeration can't hold a scan slot forever.",
+    "max_time_minutes": 60
   },
   "httpx": {
     "_comment": "Phase 1: Verifying alive subdomains using httpx-toolkit.",
-    "threads": 50
+    "threads": 50,
+    "_timeout_hours_info": "Wall-clock cap on the subfinder | httpx pipe (httpx has no native overall-duration flag).",
+    "timeout_hours": 2
   },
   "katana": {
     "_comment": "Phase 2: Spidering/Crawling for paths.",
@@ -14,7 +18,9 @@
     "parallelism": 5,
     "depth": 3,
     "_js_crawl_info": "Parse endpoints inside JS files (-jc) so lazily loaded chunks and source maps are discovered.",
-    "js_crawl": true
+    "js_crawl": true,
+    "_crawl_duration_info": "Hard cap (katana -crawl-duration) so a stuck crawl can't hold a scan slot forever.",
+    "crawl_duration": "6h"
   },
   "checker": {
     "_comment": "Phase 3: Root file discovery (package.json / package-lock.json).",
@@ -45,5 +51,19 @@
     "cache_ttl_days": 7,
     "_deep_search_info": "Also look up PHP namespaces and Java class imports (slower; results are low-confidence).",
     "deep_search": false
+  },
+  "limits": {
+    "_comment": "Size caps so one huge target can't grow a scan without bound. Hosts/files above the limit are skipped and the scan is reported as truncated (not failed).",
+    "max_hosts": 2000,
+    "max_files": 100000
+  },
+  "profiles": {
+    "_comment": "Named settings bundles selectable per request via POST /scans {\"profile\": \"...\"}. 'standard' is this file's own values (no overrides); 'lean' trades scan speed for a much smaller per-scan footprint — see INFRA.md.",
+    "lean": {
+      "extractor": {"node_pool_size": 4, "python_pool_size": 2, "php_pool_size": 2, "java_pool_size": 1, "max_workers": 16},
+      "httpx": {"threads": 25},
+      "checker": {"threads": 25},
+      "katana": {"concurrency": 5, "parallelism": 3}
+    }
   }
 }

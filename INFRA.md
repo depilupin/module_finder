@@ -104,7 +104,11 @@ Every knob is in `config/config.json` (`extractor`, `httpx`, `checker`,
 Another lever is per request: send only the `parsers` a target needs (for
 example `["js"]` for a SPA). Parsers that aren't enabled don't start daemons.
 
-> Today `config.json` is global. Every scan on a host uses the same profile.
+A `POST /scans` request can also pick `"profile": "lean"` to use the lean
+settings above for just that scan — map cost-sensitive plans to it rather than
+changing the global default. `config.json`'s own `profiles` key lets you tune
+what "lean" means without touching code; `"standard"` (the default) is always
+`config.json` as-is.
 
 ---
 
@@ -138,19 +142,22 @@ headroom for the OS and the API process.
 
 ## 4. Why the current design is single-host only
 
-The API is intentionally minimal (files on disk, one process per scan). These
-parts stop it from scaling past one machine or one API process:
+The API is intentionally minimal (one process per scan, one API process). Scan
+state and findings are in a SQL database (SQLite locally, Postgres/Supabase in
+production), which already removes the slowdown as history grows and is the
+shared store a multi-host setup needs (details in [DATABASE.md](DATABASE.md)). These parts still stop it from scaling
+past one machine or one API process:
 
 | # | Constraint | Where | Effect at scale |
 |---|---|---|---|
 | 1 | Running scans are tracked in an in-memory dict and by local PID | `src/backend/api/app.py` (`_processes`, `_pid_alive`, `os.killpg`) | You can't run uvicorn with `--workers > 1` or multiple replicas: the concurrency limit becomes per process, cancel only works on the node that started the scan, and other nodes mark scans as "failed". |
-| 2 | Scan state, events and results live on the local filesystem | `src/backend/api/store.py` | Every node would need the same disk. NFS-style shared disks handle the many small appends poorly. |
+| 2 | Events and results files live on the local filesystem | `src/backend/api/store.py` | **Partially fixed:** scan state, the queue and findings are in the database (`src/backend/database/`), so any host can read them. `events.jsonl`, the full results JSON and `failures.jsonl` are still local files, so every node would need the same disk until they move to object storage / Redis. |
 | 3 | The live stream re-reads the whole `events.jsonl` every 0.5 s per connected client | `store.read_events` | Cost grows with event count × viewers. Fine for a few scans, wasteful for 100 scans with several viewers each. |
-| 4 | The registry cache is one JSON file, rewritten whole | `utils/registry_cache.py` | Concurrent scans overwrite each other's entries (last writer wins), and each scan loads the whole file into memory. |
+| 4 | ~~The registry cache is one JSON file, rewritten whole~~ **Fixed.** | `utils/registry_cache.py` | It's now a WAL-mode SQLite database, one row per package — safe for several scans to read/write at once, with no whole-file rewrite. Still local to this host, so it doesn't help a multi-host deployment (§5 still moves it to Redis there). |
 | 5 | Registry rate limits are per scan process | `RegistryResolver._RATE_LIMITS` (npm 50/s, PyPI 20/s, OSV 20/s …) | 100 scans would allow 5,000 req/s to npm. Registries will throttle or block you, and results turn `UNVERIFIED`. |
-| 6 | No queue: extra requests are rejected with `429` | `create_scan` | Bursts of submissions fail instead of waiting. |
+| 6 | ~~No queue: extra requests are rejected with `429`~~ **Fixed.** | `create_scan`, `_dispatch_pending`, `_Supervisor` | `POST /scans` now queues up to `MODULE_FINDER_MAX_QUEUED` (`429` only once that's also full). A single in-process supervisor thread dispatches by priority then age. Still bounded by this one host's capacity — it doesn't add machines, just stops rejecting bursts outright. |
 | 7 | One connectivity monitor per scan | `utils/net_guard.py` | 100 scans means 50 probes per second to 1.1.1.1. Harmless but wasteful; one per host is enough. |
-| 8 | Running scans are lost on restart | `_reconcile` | Each deploy fails every in-flight scan. |
+| 8 | Running scans are lost on restart | `_reconcile`, `_check_running_scans` | A `running` scan whose process the API lost track of is marked `failed` (`error_code: "process_died"`) on the next reconcile and is not resumed. **Partially improved:** a scan still `queued` (not yet started) survives a restart, since the queue lives in the database — only in-flight scans are still lost. |
 
 ---
 
@@ -191,7 +198,7 @@ Browser ─▶ Your FastAPI app (users, auth, scope checks)
 
 | Change | Replaces | Fixes constraint |
 |---|---|---|
-| Store scan state in Postgres (`scans` table: id, state, mode, request, timestamps, summary, error, runner_id, heartbeat_at) | `store.py` status files | 1, 2, 8 |
+| ~~Store scan state in Postgres~~ **Done** (`src/backend/database/`: `scans` and `findings` tables; scans are claimed atomically from the queue). Still to add for multi-host: `runner_id` and `heartbeat_at` columns so one host can tell another host's scans are alive. | — | 2 (state), 8 (later) |
 | Enqueue on `POST /scans` and return `202` immediately. Report the queue position instead of a `429`. | `_mp.Process(...).start()` | 6 |
 | Runners publish events to Redis Streams (`XADD scan:<id>`); SSE reads with `XREAD BLOCK` from the client's `Last-Event-ID` | `events.jsonl` polling | 2, 3 |
 | Runners upload `scan_result.json`, `private.json` and `public_packages.json` to object storage; `/results` reads from there | local result files | 2 |

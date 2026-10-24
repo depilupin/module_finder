@@ -4,6 +4,7 @@ import queue
 import concurrent.futures
 from src.backend.core.registry import ServiceRegistry
 from src.backend.core.failure_tracker import FailureTracker
+from src.backend.core.discovery_budget import DiscoveryBudget
 from src.backend.core.reporter import initialize_private_jsonl
 from src.backend.services.recon.checker import find_root_files
 from utils.patterns import (
@@ -12,6 +13,7 @@ from utils.patterns import (
     is_java_manifest, is_wp_manifest,
     is_python_source, is_php_source, is_java_source, is_static_asset, url_path,
 )
+from utils import target_guard
 from utils.logger import get_logger
 
 # Import to trigger registration
@@ -35,6 +37,33 @@ PARSER_SERVICES = {
 
 _NON_SOURCE_SEGMENTS = ("/blog/", "/article/", "/post/", "/docs/", "/news/", "/author/", "/category/", "/tag/")
 
+# Fixed phase keys, in pipeline order. "recon" and "crawl" only run in mode "1"
+# (domain); "crawl" and "root_files" also run in mode "2" (alive_hosts); mode "3"
+# (urls) runs only "parsing", "registry" and "report". Callers (the CLI, the API
+# worker) map these keys to their own human-readable labels.
+ALL_PHASES = ["recon", "crawl", "root_files", "parsing", "registry", "report"]
+PHASE_LABELS = {
+    "recon": "Phase 1: Reconnaissance (subdomain enumeration)",
+    "crawl": "Phase 2: Crawling for paths",
+    "root_files": "Phase 3: Root File Discovery",
+    "parsing": "Phase 4: Parallel AST Parsing & Manifest Extraction",
+    "registry": "Phase 5: Registry Enrichment (isPublic verification)",
+    "report": "Generating report",
+}
+
+
+class ReconFailed(RuntimeError):
+    """Reconnaissance produced nothing to work with (no live hosts / no crawled paths)."""
+
+
+def phases_for_mode(mode: str) -> list[str]:
+    """The subset of ALL_PHASES that *mode* ("1"/"2"/"3") actually runs."""
+    if mode == "1":
+        return list(ALL_PHASES)
+    if mode == "2":
+        return [p for p in ALL_PHASES if p != "recon"]
+    return [p for p in ALL_PHASES if p not in ("recon", "crawl", "root_files")]
+
 
 def classify_url(url):
     """Return (category, parser_key) for a discovered URL, or (None, None) to skip it."""
@@ -55,11 +84,15 @@ def classify_url(url):
     return "src", "js"
 
 
-def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, output_dir, config, callbacks=None):
+def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, output_dir, config, callbacks=None, budget=None):
     if callbacks is None:
         callbacks = {}
+    if budget is None:
+        limits = config.get("limits", {})
+        budget = DiscoveryBudget(max_hosts=limits.get("max_hosts"), max_files=limits.get("max_files"))
 
-    on_phase = callbacks.get("on_phase", lambda msg: None)
+    on_phase = callbacks.get("on_phase", lambda key: None)
+    on_count = callbacks.get("on_count", lambda **kwargs: None)
     on_parsing_start = callbacks.get("on_parsing_start", lambda counts: None)
     on_parsing_progress = callbacks.get("on_parsing_progress", lambda task_type, advance: None)
     on_parsing_error = callbacks.get("on_parsing_error", lambda err: None)
@@ -108,47 +141,52 @@ def run_pipeline(mode, target_domain, path_to_target_file, ts, result_file, outp
                 log.error("Target URL file not found.")
                 return
         else:
-            on_phase("Phase 1 & 2: Reconnaissance")
             recon_result = recon.execute({
                 "mode": mode,
                 "target": target_domain if mode == "1" else path_to_target_file,
                 "alive_file": alive_file,
-                "paths_file": paths_file
+                "paths_file": paths_file,
+                "on_phase": on_phase,
+                "on_count": on_count,
+                "budget": budget,
             })
 
             if not recon_result.get("success"):
-                return
+                raise ReconFailed("reconnaissance found nothing reachable (no live hosts or no crawled paths)")
 
             alive_file = recon_result.get("alive_file") or alive_file
             paths_file = recon_result.get("paths_file") or paths_file
 
         if alive_file and os.path.exists(alive_file) and mode != "3":
-            on_phase("Phase 3: Root File Discovery")
+            on_phase("root_files")
             # Checker appends all found root manifests to paths_file
-            find_root_files(alive_file, paths_file, config)
+            find_root_files(alive_file, paths_file, config, on_count=on_count)
 
         if paths_file and os.path.exists(paths_file):
-            on_phase("Phase 4: Parallel AST Parsing & Manifest Extraction")
+            on_phase("parsing")
             _run_parsing_phase(
                 paths_file, result_file, parsers, file_lock, config,
                 on_parsing_start, on_parsing_progress, on_parsing_error,
-                on_interrupt, failure_tracker,
+                on_interrupt, failure_tracker, budget, on_count,
             )
 
         # Phase 5: Registry Enrichment — verify isPublic for each dependency
         if os.path.exists(result_file):
             enrichment_enabled = config.get("enrichment", {}).get("enabled", True)
             if enrichment_enabled:
-                on_phase("Phase 5: Registry Enrichment (isPublic verification)")
+                on_phase("registry")
                 from src.backend.core.registry_resolver import RegistryResolver
                 on_enrichment_progress = callbacks.get("on_enrichment_progress", lambda done, total: None)
+                on_finding = callbacks.get("on_finding", lambda risk, entry_count: None)
                 resolver = RegistryResolver(output_dir, config)
                 try:
-                    resolver.enrich(result_file, on_progress=on_enrichment_progress)
+                    resolver.enrich(result_file, on_progress=on_enrichment_progress, on_finding=on_finding)
                 except KeyboardInterrupt:
                     log.warning("Registry enrichment interrupted — partial results preserved.")
                 except Exception as e:
                     log.error(f"Registry enrichment failed: {e}")
+
+        on_phase("report")
 
     finally:
         failure_path = os.path.join(output_dir, "failures.jsonl")
@@ -175,13 +213,16 @@ def _dedupe_key(url):
     return url.split("#", 1)[0].rstrip("/")
 
 
-def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_start, on_progress, on_error, on_interrupt, failure_tracker=None):
+def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_start, on_progress, on_error,
+                       on_interrupt, failure_tracker=None, budget=None, on_count=None):
+    on_count = on_count or (lambda **kwargs: None)
     lines_data = []  # list of (url, sub_type, service_key)
     counts = {"lock": 0, "pkg": 0, "map": 0, "har": 0, "js": 0, "src": 0, "php": 0, "python": 0, "java": 0, "wp": 0}
     # Shared across static and dynamically discovered URLs so the same resource
     # (e.g. a vendor .map referenced by many bundles) is downloaded only once.
     seen_urls = set()
     seen_lock = threading.Lock()
+    blocked = 0
     with open(path_file, 'r', encoding="utf-8", errors="replace") as f:
         for line in f:
             url = line.strip()
@@ -195,12 +236,23 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
             if cat is None or srv not in parsers:
                 continue
 
+            if not target_guard.is_allowed(url):
+                blocked += 1
+                on_count(blocked=blocked)
+                continue
+            if budget is not None and not budget.allow_file():
+                continue  # size/time cap reached — on_count(truncated=...) via budget.snapshot()
+
             seen_urls.add(key)
             counts[cat] += 1
             lines_data.append((url, cat, srv))
 
     MAX_WORKERS = config.get("extractor", {}).get("max_workers", 50)
     on_start(counts)
+    if budget is not None:
+        snap = budget.snapshot()
+        if snap["truncated"] or snap["partial"]:
+            on_count(**snap)
 
     dynamic_tasks_queue = queue.Queue()
 
@@ -245,6 +297,12 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
                 with seen_lock:
                     if key in seen_urls:
                         continue
+                    if not target_guard.is_allowed(dyn_url):
+                        blocked += 1
+                        on_count(blocked=blocked)
+                        continue
+                    if budget is not None and not budget.allow_file():
+                        continue
                     seen_urls.add(key)
                 active_futures.add(_submit(dyn_url, dyn_cat, "js", speculative))
                 on_progress(f"{dyn_cat}_total", 1)
@@ -280,6 +338,11 @@ def _run_parsing_phase(path_file, result_file, parsers, file_lock, config, on_st
     finally:
         # Never block on stuck workers, but drop everything that has not started.
         executor.shutdown(wait=False, cancel_futures=True)
+
+    if budget is not None:
+        snap = budget.snapshot()
+        if snap["truncated"] or snap["partial"]:
+            on_count(**snap)
 
     if interrupted:
         # Let in-flight workers finish (or hit their own timeouts) before later

@@ -3,7 +3,7 @@ import os
 import re
 
 from utils.logger import get_logger
-from src.backend.core.risk import risk_score, risk_reason, risk_tier, is_private_finding
+from src.backend.core.risk import risk_score, risk_reason, risk_tier, is_private_finding, tier_bucket
 
 log = get_logger()
 
@@ -393,10 +393,25 @@ def generate_report(output_dir, result_file):
             bucket_entry["riskTier"] = _risk_tier(bucket_entry["riskScore"])
         if "riskSummary" not in bucket_entry:
             bucket_entry["riskSummary"] = f"{bucket_entry['classification']} ({bucket_entry['riskTier']}): {bucket_entry['riskReason']}"
+        bucket_entry["group"] = key
         grouped[key].append(bucket_entry)
 
     json_path = os.path.join(output_dir, "scan_result.json")
     _write_json_atomic(json_path, grouped)
+
+    # Flat, risk-sorted index for GET /scans/{id}/findings pagination, and a
+    # by-tier breakdown for the status summary — both built from the same rows
+    # already assembled above, so they can never disagree with scan_result.json.
+    findings_index = sorted(
+        (e for rows in grouped.values() for e in rows),
+        key=lambda e: e.get("riskScore", 0), reverse=True,
+    )
+    findings_index_path = os.path.join(output_dir, "findings_index.json")
+    _write_json_atomic(findings_index_path, findings_index)
+
+    by_tier = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+    for e in findings_index:
+        by_tier[tier_bucket(e)] += 1
 
     private_entries = _build_private_entries(entries)
     private_path = os.path.join(output_dir, "private.json")
@@ -415,4 +430,6 @@ def generate_report(output_dir, result_file):
         "private_path": private_path,
         "private_jsonl_path": private_jsonl_path,
         "public_packages_path": public_path,
+        "findings_index_path": findings_index_path,
+        "by_tier": by_tier,
     }

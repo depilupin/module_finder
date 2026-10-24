@@ -5,6 +5,7 @@ from utils.logger import get_logger
 
 log = get_logger()
 
+
 class ReconService(BaseService):
     def initialize(self, config: dict):
         self.config = config
@@ -14,20 +15,25 @@ class ReconService(BaseService):
         target = payload.get("target")
         alive_file = payload.get("alive_file")
         paths_file = payload.get("paths_file")
+        on_phase = payload.get("on_phase") or (lambda key: None)
+        on_count = payload.get("on_count") or (lambda **kwargs: None)
 
         if mode == "1":
-            c1 = find_alive_subdomains(target, alive_file, self.config)
+            on_phase("recon")
+            c1 = find_alive_subdomains(target, alive_file, self.config, on_count=on_count)
             if c1 == 0:
                 log.error("No subdomains found. WAF blocked or invalid target?")
                 return {"success": False}
-            c2 = enumerate_paths(alive_file, paths_file, self.config)
+            on_phase("crawl")
+            c2 = enumerate_paths(alive_file, paths_file, self.config, on_count=on_count)
             if c2 == 0:
                 log.error("No paths found by Katana. WAF blocked?")
                 return {"success": False}
             return {"success": True, "alive_file": alive_file, "paths_file": paths_file}
 
         elif mode == "2":
-            c2 = enumerate_paths(target, paths_file, self.config)
+            on_phase("crawl")
+            c2 = enumerate_paths(target, paths_file, self.config, on_count=on_count)
             if c2 == 0:
                 log.error("No paths found by Katana.")
                 return {"success": False}

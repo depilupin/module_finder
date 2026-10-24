@@ -120,7 +120,7 @@ VOLUME ["/app/output", "/app/.cache"]
 
 # 9. Define entrypoint and default command.
 # Interactive CLI by default. For the HTTP API:
-#   docker run -p 8000:8000 -e MODULE_FINDER_API_KEY=... module-finder module-finder-api
-EXPOSE 8000
+#   docker run -p 8001:8001 --env-file .env module-finder module-finder-api
+EXPOSE 8001
 ENTRYPOINT ["uv", "run"]
 CMD ["module-finder"]

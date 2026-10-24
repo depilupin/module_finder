@@ -10,6 +10,8 @@ dependencies = [
     "libcst>=1.9.0",
     "fastapi>=0.115",
     "uvicorn>=0.30",
+    "sqlalchemy>=2.1.4",
+    "psycopg[binary]>=3.3.6",
 ]
 
 [project.scripts]

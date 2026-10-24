@@ -3,6 +3,177 @@
 All notable changes to Module Finder are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] — 2026-10-24 — database storage
+
+Scan state moves from per-scan JSON files to a SQL database, so the API stays
+fast as scan history grows.
+
+### Added
+
+- **Database storage (`src/backend/database/`).** Scan status, the queue
+  and paginated findings are stored through SQLAlchemy. `MODULE_FINDER_DATABASE_URL`
+  picks the backend: SQLite (`output/scanner.db`, the default) for development
+  and tests, Postgres (a dedicated Supabase project) for production. One
+  implementation serves both. Tables (`scans`, `findings`) are created on
+  startup; there are no migrations yet, so later schema changes need a manual
+  `ALTER TABLE`.
+- **`MODULE_FINDER_DB_SCHEMA`** (default `scanner`): the scanner's Postgres
+  schema, kept out of `public`, which Supabase exposes over REST.
+- **`MODULE_FINDER_PROGRESS_INTERVAL`** (default 3 s): how often each running
+  scan saves its progress snapshot to the database. Live events still update
+  every second.
+- **`GET /health` reports `database`**, and `ok` turns `false` when the
+  database is unreachable.
+- **Postgres test run:** `tests/core/test_repository.py` runs on SQLite always,
+  and against Postgres too when `MODULE_FINDER_TEST_POSTGRES_URL` is set.
+- `DEPLOY.md` §11: Supabase setup (least-privilege role, schema, pooler URL).
+- `DATABASE.md`: the database reference — code layout, what's stored where,
+  both tables and their indexes, SQLite and Postgres configuration, Supabase
+  setup, how the queue claim works, the repository API, changing the schema
+  without migrations, testing, benchmarks and troubleshooting. The other docs
+  link to it.
+
+### Changed
+
+- **Measured speed-up** (200 queued scans on top of 5,000 finished ones, the
+  same benchmark on SQLite and Postgres): `GET /scans?ids=` (100 ids) went from
+  39 s to about 30 ms, `POST /scans` from 1.2 s to about 30 ms, the supervisor
+  tick from 720 ms to about 5 ms, and none of them grow with history any more.
+- **The queue claims scans atomically** in the database (a conditional
+  `queued -> running` update), so a scan can't be launched twice, even by a
+  second dispatcher.
+- `/health` caches tool detection for 5 minutes. A PATH lookup took ~200 ms per
+  tool on WSL, which made every health check take ~0.9 s.
+- The supervisor ticks every 2 s (was 1 s), and the SSE stream checks the
+  database every 5 s instead of on every 0.5 s tick, to keep traffic to a
+  remote database low.
+- `store.py` now only handles files (events, results, failures).
+- All database code lives in `src/backend/database/`: `models.py` (tables),
+  `engine.py` (SQLite/Postgres engines), `repository.py` (every query),
+  `connection.py` (the per-process instance). Import it as
+  `from src.backend import database`.
+- New dependencies: `sqlalchemy` 2.1.4, `psycopg[binary]` 3.3.6.
+
+### Fixed
+
+- The scanner failed to start as a least-privilege Postgres role.
+  `CREATE SCHEMA IF NOT EXISTS` still requires create-on-database permission
+  even when the schema exists, so the scanner now checks for the schema first.
+  Covered by a regression test.
+- The `report` phase was announced twice per scan.
+
+### Not migrated
+
+- Scans recorded in the old per-scan `status.json` files aren't imported.
+
+---
+
+## [Unreleased] — 2026-10-24
+
+ThreadScan integration: the changes needed before a real app can drive the
+scanner API in production. Full detail: [REQUIRED_CHANGES.md](REQUIRED_CHANGES.md),
+[API.md](API.md), [REQ_RES.md](REQ_RES.md).
+
+### Added
+
+- **SSRF guard (`utils/target_guard.py`).** Every scan target — at submission
+  (`POST /scans`, `422 target_not_allowed`) and again at actual fetch time
+  (silently skipped, counted as `blocked`) — must resolve to a public address.
+  Blocks loopback, RFC 1918 ranges, link-local, cloud metadata endpoints
+  (`169.254.169.254`, `fd00:ec2::254`), and unresolvable names. Redirects are
+  now followed by hand (`utils/fetcher.py`, `services/recon/enumeration.py`) so
+  a redirect can't reach a private address either. Disable only for local
+  testing with `MODULE_FINDER_ALLOW_PRIVATE_TARGETS=true`. This is defense in
+  depth — the egress firewall in `DEPLOY.md` §2 is still the primary control.
+- **Local file reads are off by default** (`utils/fetcher.enable_local_files()`).
+  Only `src/frontend/cli.py` turns them on; an API-driven scan can never read a
+  path off the scanner's own disk.
+- **Stuck-scan detection and a time budget.** A running scan with no progress
+  for `MODULE_FINDER_STALL_MINUTES` (default 30) is stopped and marked
+  `failed` (`error_code: "stalled"`). A scan still making progress at
+  `MODULE_FINDER_MAX_SCAN_HOURS` (default 24, overridable per request via
+  `max_hours`) stops discovering anything new and completes with what it has
+  (`partial: true`) instead of running forever (`src/backend/core/discovery_budget.py`).
+  `subfinder -max-time`, `katana -crawl-duration`, and a Python-side wall-clock
+  cap on the `subfinder | httpx-toolkit` pipe (httpx has no native one) catch
+  tool-level hangs. New `config.json` `limits.max_hosts` / `limits.max_files`
+  cap scan size (`truncated: true` when hit).
+- **Live progress snapshot.** `GET /scans/{id}` now carries the same `progress`
+  object the SSE stream pushes — phase, per-category parsing/registry counts,
+  live findings-so-far by tier, `truncated`/`partial` — so polling-only clients
+  get the same detail as the event stream. Pipeline phases are now fixed keys
+  (`recon`, `crawl`, `root_files`, `parsing`, `registry`, `report`) instead of
+  free-text messages, and each mode only reports the phases it actually runs.
+- **A real queue.** `POST /scans` always queues (up to `MODULE_FINDER_MAX_QUEUED`,
+  default 200; `429` only once that's full too) instead of rejecting as soon as
+  `MODULE_FINDER_MAX_SCANS` is busy. One in-process supervisor thread dispatches
+  by priority then age; `GET /scans/{id}` reports `queue_position` while
+  waiting. Scans still queued survive an API restart.
+- **`GET /scans?ids=&state=`** — fetch exactly a set of scan IDs, or filter by
+  state, instead of paging through every scan on the host.
+- **Per-scan `profile` and `priority`.** `POST /scans` accepts
+  `"profile": "lean"` (smaller footprint, see `INFRA.md` §2) and
+  `"priority": 0-9` (higher leaves the queue first). `config.json` gained a
+  `profiles` key so the bundles are tunable without code changes.
+- **`error_code` on failed scans** (`stalled`, `no_live_hosts`, `tool_missing`,
+  `process_died`, `internal` — the last hides the raw exception from the API
+  response and logs it server-side only) and **`code` on `422` validation
+  errors** (`invalid_domain`, `invalid_target`, `target_not_allowed`,
+  `too_many_targets`, `unknown_parser`).
+- **`GET /scans/{id}/findings`** — paginated, filterable (`tier`,
+  `classification`, `q`) findings with facet counts, reading from a new
+  risk-sorted `findings_index.json` instead of the full result set.
+  **`GET /scans/{id}/failures`** — paginated list of files that failed to
+  download or parse. `summary.by_tier` (critical/high/medium/low/info) added
+  to every scan's summary.
+- **Retention.** Finished scans older than `MODULE_FINDER_RETENTION_DAYS`
+  (default 30; `0` disables it) are deleted automatically by the supervisor.
+  `DELETE /scans/{id}/data` removes one immediately. `result_expires_at` on
+  the scan status tells a client how long it has to save what it needs.
+- **`GET /health`** — liveness, running/queued counts, and which recon/parser
+  tools (`subfinder`, `httpx-toolkit`, `katana`, `node`, `php`, `java`) are
+  actually installed.
+- **`client_ref`** on `POST /scans` — an idempotency key; resubmitting the same
+  one returns the original scan instead of starting a duplicate.
+- **`api_version: 2`** merged into every JSON object response (not the two
+  array-shaped ones: `GET /scans` and the SSE stream, which keep their
+  existing shape).
+
+### Changed
+
+- **Default port 8000 → 8001**, so the scanner doesn't collide with a backend
+  that uses 8000 on the same host (`.env`, `.env.example`, `Dockerfile`,
+  `README.md`, docs).
+- **Linux/POSIX required.** The API refuses to start on any other `os.name`
+  (`os.setpgrp()`/`os.killpg()`, used for scan isolation and cancellation,
+  don't exist on Windows). Run it in Docker or WSL.
+- **Registry cache is now SQLite (WAL mode)**, one row per package, instead of
+  one JSON file read and rewritten whole (`utils/registry_cache.py`). Safe for
+  several scans to read/write at once; no more last-writer-wins. Falls back to
+  an in-memory-only cache with a warning if its directory isn't writable,
+  rather than crashing the scan (a real regression caught by end-to-end
+  testing against this repo's own `.cache/`, root-owned from an earlier Docker
+  run — the old JSON cache degraded the same way but only failed at flush
+  time; the new one failed at connect time until this fix).
+- **Recon failing outright now fails the scan** (`error_code: "no_live_hosts"`)
+  instead of silently completing with an empty report.
+- **URL classification uses real extension/path checks**
+  (`utils/patterns.py` was already like this; recon tooling now consistently
+  filters through `target_guard` too — htpx/katana output and discovered hosts
+  that resolve off the public internet are dropped before the next phase).
+
+### Tests
+
+- `tests/core/test_target_guard.py`, `test_discovery_budget.py`,
+  `test_registry_cache_sqlite.py`, `test_config.py`, `test_risk.py` (new).
+- `tests/core/test_api.py` rewritten for the queue/dispatcher design: a
+  blocking fake process for concurrency/stall/queue-position tests, an
+  instant-complete one for simple lifecycle tests; the background supervisor
+  thread is never started in tests — `_dispatch_pending()` and
+  `_check_running_scans()` are called directly for determinism.
+
+---
+
 ## [Unreleased] — 2026-10-23
 
 An accuracy, correctness and performance overhaul. The main goal is fewer false

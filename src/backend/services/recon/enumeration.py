@@ -5,8 +5,14 @@ import subprocess
 from urllib.parse import urljoin, urlparse
 
 from utils.logger import get_logger
+from utils import target_guard
+from utils.proc_timeout import watchdog
 
 log = get_logger()
+
+
+def _noop_count(**kwargs):
+    pass
 
 
 def _request_verify() -> bool:
@@ -150,12 +156,25 @@ _MAX_DISCOVERY_BYTES = 2 * 1024 * 1024
 
 
 def _fetch_text(url, timeout=10):
-    """GET a page for host discovery (shared session/UA, NetGuard-aware, size-capped)."""
+    """GET a page for host discovery (shared session/UA, NetGuard-aware, size-capped,
+    SSRF-guarded)."""
     from utils.fetcher import session
     from utils.net_guard import net_guard
     try:
+        if not target_guard.is_allowed(url):
+            return ""
         net_guard.wait_for_connection()
-        with session.get(url, timeout=timeout, allow_redirects=True, verify=_request_verify(), stream=True) as response:
+        with session.get(url, timeout=timeout, allow_redirects=False, verify=_request_verify(), stream=True) as response:
+            redirects = 0
+            while response.status_code in (301, 302, 303, 307, 308) and redirects < 5:
+                location = response.headers.get("Location")
+                if not location:
+                    break
+                url = urljoin(url, location)
+                if not target_guard.is_allowed(url):
+                    return ""
+                response = session.get(url, timeout=timeout, allow_redirects=False, verify=_request_verify(), stream=True)
+                redirects += 1
             if response.status_code >= 400:
                 return ""
             raw = response.raw.read(_MAX_DISCOVERY_BYTES, decode_content=True) or b""
@@ -199,7 +218,9 @@ def discover_additional_hosts(domain, seed_urls=None, config=None):
     """Breadth-first discovery of related hosts from robots.txt, sitemaps, security files, and HTML/JS refs.
 
     Crawls at most ``discovery.max_depth`` link levels and ``discovery.max_requests``
-    pages, following only in-scope (target domain) URLs.
+    pages, following only in-scope (target domain) URLs. Every fetch is checked by
+    target_guard, so this can never be used to probe an internal address even when
+    a subdomain is technically "in scope" but resolves off the public internet.
     """
     if not domain:
         return []
@@ -256,11 +277,12 @@ def discover_additional_hosts(domain, seed_urls=None, config=None):
         if not frontier or requests_made >= max_requests:
             break
 
-    # Keep only valid hostnames that are in or under the target domain.
+    # Keep only valid hostnames that are in or under the target domain AND
+    # resolve to a public address.
     filtered = set()
     for host in discovered:
         host = host.lower().rstrip(".")
-        if host and not host.startswith(".") and _in_scope(host, domain_root):
+        if host and not host.startswith(".") and _in_scope(host, domain_root) and target_guard.is_allowed(host):
             filtered.add(host)
     return sorted(filtered)
 
@@ -272,7 +294,9 @@ def _origin(url):
 
 
 def _probe_alive(hosts, threads):
-    """Return the alive origins among *hosts* using httpx-toolkit."""
+    """Return the alive origins among *hosts* using httpx-toolkit. Hosts that
+    don't resolve to a public address are dropped before the probe ever runs."""
+    hosts = [h for h in hosts if target_guard.is_allowed(h)]
     if not hosts:
         return []
     import tempfile
@@ -284,7 +308,8 @@ def _probe_alive(hosts, threads):
             ["httpx-toolkit", "-l", tmp.name, "-silent", "-t", str(threads), "-timeout", "10"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=600,
         )
-        return [o for o in (_origin(normalize_url(line.strip())) for line in proc.stdout.splitlines()) if o]
+        return [o for o in (_origin(normalize_url(line.strip())) for line in proc.stdout.splitlines())
+                if o and target_guard.is_allowed(o)]
     except Exception as e:
         log.debug(f"Alive probe for discovered hosts failed: {e}")
         return []
@@ -295,19 +320,24 @@ def _probe_alive(hosts, threads):
             pass
 
 
-def find_alive_subdomains(domain, output_file, config):
+def find_alive_subdomains(domain, output_file, config, on_count=None, budget=None):
     """Run subfinder piped to httpx to get alive subdomains with recursive host discovery.
 
     The output file lists alive origins (scheme://host[:port]) so non-default ports
-    and http-only hosts survive into crawling and root-file checks.
+    and http-only hosts survive into crawling and root-file checks. Every discovered
+    host is checked by target_guard before being written out, so a subdomain that
+    resolves off the public internet never reaches later phases.
     """
+    on_count = on_count or _noop_count
     log.info(f"Targeting: {domain}")
 
     sub_t = config.get("subfinder", {}).get("threads", 10)
+    sub_max_time = config.get("subfinder", {}).get("max_time_minutes", 60)
     http_t = config.get("httpx", {}).get("threads", 50)
+    http_timeout_hours = config.get("httpx", {}).get("timeout_hours", 2)
 
     subfinder_proc = subprocess.Popen(
-        ["subfinder", "-d", domain, "-silent", "-t", str(sub_t)],
+        ["subfinder", "-d", domain, "-silent", "-t", str(sub_t), "-max-time", str(sub_max_time)],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
     )
     httpx_proc = subprocess.Popen(
@@ -318,17 +348,26 @@ def find_alive_subdomains(domain, output_file, config):
         text=True,
     )
     subfinder_proc.stdout.close()
+    # httpx-toolkit has no native overall-duration flag; cap the whole pipe by hand.
+    pipe_timer = watchdog(httpx_proc, http_timeout_hours * 3600)
 
     origins_by_host = {}
+    subdomains_seen = 0
 
     def _add_origin(origin):
         host = _canonical_host(origin)
-        if not host:
+        if not host or not target_guard.is_allowed(host):
             return
-        # Prefer https when a host answers on both schemes
+        # Prefer https when a host answers on both schemes; upgrading an
+        # already-counted host doesn't consume another slot of the budget.
         current = origins_by_host.get(host)
-        if current is None or (current.startswith("http://") and origin.startswith("https://")):
-            origins_by_host[host] = origin
+        if current is not None:
+            if current.startswith("http://") and origin.startswith("https://"):
+                origins_by_host[host] = origin
+            return
+        if budget is not None and not budget.allow_host():
+            return
+        origins_by_host[host] = origin
 
     aborted = False
     log.info("Finding subdomains...")
@@ -337,14 +376,18 @@ def find_alive_subdomains(domain, output_file, config):
             sub_str = line.strip()
             if not sub_str:
                 continue
+            subdomains_seen += 1
             origin = _origin(normalize_url(sub_str))
             if origin:
                 _add_origin(origin)
+            on_count(subdomains=subdomains_seen, live_hosts=len(origins_by_host))
     except KeyboardInterrupt:
         log.warning("Ctrl+C detected! Skipping Subdomain Enumeration...")
         aborted = True
         subfinder_proc.terminate()
         httpx_proc.terminate()
+    finally:
+        pipe_timer.cancel()
 
     for proc in [httpx_proc, subfinder_proc]:
         try:
@@ -360,6 +403,7 @@ def find_alive_subdomains(domain, output_file, config):
             alive_extra = _probe_alive(extra_hosts, http_t)
             for origin in alive_extra:
                 _add_origin(origin)
+            on_count(subdomains=subdomains_seen, live_hosts=len(origins_by_host))
             log.info(f"Discovered {len(extra_hosts)} additional related hosts ({len(alive_extra)} alive)")
 
     count = len(origins_by_host)
@@ -383,17 +427,22 @@ _KATANA_EXCLUDED_EXTENSIONS = ",".join([
 ])
 
 
-def enumerate_paths(path, output_file, config):
-    """Run katana on alive subdomains to find paths."""
+def enumerate_paths(path, output_file, config, on_count=None):
+    """Run katana on alive subdomains to find paths. Discovered URLs that resolve
+    off the public internet are dropped before they reach Phase 4."""
+    on_count = on_count or _noop_count
     log.info(f"Targeting list: {path}")
 
     kat_c = config.get("katana", {}).get("concurrency", 10)
     kat_p = config.get("katana", {}).get("parallelism", 5)
     kat_d = config.get("katana", {}).get("depth", 3)
+    kat_duration = config.get("katana", {}).get("crawl_duration", "6h")
 
     cmd = ["katana", "-list", path, "-silent", "-c", str(kat_c), "-p", str(kat_p), "-d", str(kat_d),
            # Drop binary/style assets at the source: they never contain dependencies
-           "-ef", _KATANA_EXCLUDED_EXTENSIONS]
+           "-ef", _KATANA_EXCLUDED_EXTENSIONS,
+           # Hard cap so a stuck crawl can't hold a scan slot forever
+           "-crawl-duration", str(kat_duration)]
     if config.get("katana", {}).get("js_crawl", True):
         # Parse endpoints inside JS files so lazily loaded chunks and maps are found
         cmd.append("-jc")
@@ -411,9 +460,10 @@ def enumerate_paths(path, output_file, config):
     try:
         for line in process.stdout:
             path_str = line.strip()
-            if path_str and path_str not in unique_paths:
+            if path_str and path_str not in unique_paths and target_guard.is_allowed(path_str):
                 unique_paths.add(path_str)
                 count += 1
+                on_count(files_found=count)
     except KeyboardInterrupt:
         log.warning("Ctrl+C detected! Skipping Path Enumeration...")
         aborted = True

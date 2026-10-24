@@ -76,11 +76,22 @@ def test_url_classification():
 
 # ─── Fetcher ──────────────────────────────────────────────────────────────────
 
-def test_local_json_files_are_parsed(tmp_path):
+def test_local_json_files_are_parsed(tmp_path, monkeypatch):
+    import utils.fetcher as fetcher_mod
     from utils.fetcher import in_memory_fetch
+    # Local file reads are disabled by default (only the CLI enables them) so an
+    # API-driven scan can never make the scanner read its own disk.
+    monkeypatch.setattr(fetcher_mod, "_allow_local_files", True)
     p = tmp_path / "package.json"
     p.write_text('{"dependencies": {"left-pad": "1.3.0"}}')
     assert in_memory_fetch(str(p), as_json=True) == {"dependencies": {"left-pad": "1.3.0"}}
+
+
+def test_local_file_reads_refused_by_default(tmp_path):
+    from utils.fetcher import in_memory_fetch
+    p = tmp_path / "package.json"
+    p.write_text('{"dependencies": {"left-pad": "1.3.0"}}')
+    assert in_memory_fetch(str(p), as_json=True) is None
 
 
 # ─── Python manifests ─────────────────────────────────────────────────────────

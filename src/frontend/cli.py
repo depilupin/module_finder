@@ -19,6 +19,8 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskPr
 from utils.logo import show_logo
 from utils.helpers import get_timestring
 from utils.net_guard import net_guard
+from utils.fetcher import enable_local_files
+from src.backend.core.orchestrator import PHASE_LABELS
 from src.backend.core.config import load_config
 from src.backend.core.orchestrator import run_pipeline
 from src.backend.core.reporter import generate_report
@@ -252,6 +254,9 @@ def display_report_table(stats):
 
 def main():
     show_logo()
+    # Only the interactive CLI may read a local file by "URL" (e.g. a package.json
+    # path typed at a prompt). API-driven scans never do — see utils/fetcher.py.
+    enable_local_files()
     config = load_config()
 
     scan_name = Prompt.ask("\n[bold green]▸[/bold green] Enter folder name (e.g. target1) [cyan][Enter for output root][/cyan]", default="").strip()
@@ -314,9 +319,10 @@ def main():
 
     net_guard.start(on_down=_on_network_down, on_up=_on_network_up)
 
-    def on_phase(msg):
+    def on_phase(phase_key):
+        label = PHASE_LABELS.get(phase_key, phase_key)
         console.print("\n")
-        console.rule(f"[bold green]▶[/bold green] [bold white]{msg}[/bold white]", style="green")
+        console.rule(f"[bold green]▶[/bold green] [bold white]{label}[/bold white]", style="green")
 
     def make_callbacks():
         _progress = Progress(

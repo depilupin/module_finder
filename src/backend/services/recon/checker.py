@@ -4,6 +4,8 @@ import tempfile
 import subprocess
 from urllib.parse import urlparse
 from utils.logger import get_logger
+from utils import target_guard
+from utils.proc_timeout import watchdog
 
 log = get_logger()
 
@@ -92,12 +94,51 @@ def _probe_catchall_hosts(origins, probe_token, threads, timeout):
     return found
 
 
-def find_root_files(alive_file, paths_file, config):
+def _write_guarded_copy(alive_file):
+    """Write a copy of alive_file with any non-public host dropped. Returns the
+    temp NamedTemporaryFile (caller must unlink its .name) or None if nothing
+    was dropped (alive_file can be used as-is)."""
+    kept, dropped = [], 0
+    with open(alive_file, "r") as f:
+        for line in f:
+            host = line.strip()
+            if not host:
+                continue
+            if target_guard.is_allowed(host):
+                kept.append(host)
+            else:
+                dropped += 1
+    if not dropped:
+        return None
+    log.info(f"Dropping {dropped} host(s) that don't resolve to a public address before manifest probing")
+    tmp = tempfile.NamedTemporaryFile(mode="w", delete=False, suffix="_guarded_alive.txt")
+    tmp.write("\n".join(kept) + ("\n" if kept else ""))
+    tmp.close()
+    return tmp
+
+
+def find_root_files(alive_file, paths_file, config, on_count=None):
     """
     Reads alive subdomains and checks for common manifest files and
     WP paths at each subdomain root using httpx-toolkit.
     Appends any found URLs (200 OK) directly to the paths_file for parsing in Phase 4.
     """
+    guarded_file = _write_guarded_copy(alive_file)
+    if guarded_file is not None:
+        alive_file = guarded_file.name
+
+    try:
+        _find_root_files_guarded(alive_file, paths_file, config, on_count=on_count)
+    finally:
+        if guarded_file is not None:
+            try:
+                os.unlink(guarded_file.name)
+            except OSError:
+                pass
+
+
+def _find_root_files_guarded(alive_file, paths_file, config, on_count=None):
+    on_count = on_count or (lambda **kwargs: None)
     total_subdomains = 0
     with open(alive_file, "r") as f:
         for line in f:
@@ -111,6 +152,7 @@ def find_root_files(alive_file, paths_file, config):
     chk_t = config.get("checker", {}).get("threads", 50)
     chk_timeout = config.get("checker", {}).get("timeout", 10)
     probe_spa = config.get("checker", {}).get("probe_spa", True)
+    httpx_timeout_hours = config.get("httpx", {}).get("timeout_hours", 2)
 
     target_alive_file = alive_file
     temp_filtered_file = None
@@ -125,13 +167,17 @@ def find_root_files(alive_file, paths_file, config):
                  "-mc", "200", "-silent", "-t", str(chk_t), "-timeout", str(chk_timeout), "-fr"],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
             )
+            spa_timer = watchdog(spa_proc, httpx_timeout_hours * 3600)
             spa_catchalls = set()
-            for line in spa_proc.stdout:
-                line = line.strip()
-                if line:
-                    parsed = urlparse(line)
-                    if parsed.netloc:
-                        spa_catchalls.add(parsed.netloc.lower())
+            try:
+                for line in spa_proc.stdout:
+                    line = line.strip()
+                    if line:
+                        parsed = urlparse(line)
+                        if parsed.netloc:
+                            spa_catchalls.add(parsed.netloc.lower())
+            finally:
+                spa_timer.cancel()
             spa_proc.wait(timeout=10)
 
             if spa_catchalls:
@@ -164,16 +210,22 @@ def find_root_files(alive_file, paths_file, config):
                      "-mc", "200", "-silent", "-t", str(chk_t), "-timeout", str(chk_timeout), "-fr"],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
                 )
-                for line in process.stdout:
-                    url = line.strip()
-                    if not url: continue
-                    # We found a root file, append it to paths_file for Phase 4
-                    out_f.write(url + "\n")
-                    found += 1
+                main_timer = watchdog(process, httpx_timeout_hours * 3600)
+                try:
+                    for line in process.stdout:
+                        url = line.strip()
+                        if not url: continue
+                        # We found a root file, append it to paths_file for Phase 4
+                        out_f.write(url + "\n")
+                        found += 1
+                        on_count(files_found=found)
+                finally:
+                    main_timer.cancel()
             if catchall_origins:
                 for url in _probe_catchall_hosts(catchall_origins, probe_token, chk_t, chk_timeout):
                     out_f.write(url + "\n")
                     found += 1
+                    on_count(files_found=found)
     except KeyboardInterrupt:
         log.warning("Ctrl+C detected! Skipping Phase 3...")
         aborted = True

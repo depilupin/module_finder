@@ -2,13 +2,21 @@
 utils/registry_cache.py
 
 Thread-safe persistent disk cache for registry lookup results.
-Maps (registry, package_name) → isPublic with a configurable TTL.
+Maps (registry, package_name) -> a JSON-serializable value (bool or list) with a
+configurable TTL.
+
+Backed by SQLite in WAL mode (one row per key) instead of a single JSON file that
+is read and rewritten whole on every flush. WAL mode lets multiple processes (one
+per concurrently running scan) read and write the same database file safely
+without external locking, and a crash mid-write never corrupts previously
+committed rows the way a half-written JSON file could.
 """
 
 import json
 import os
-import time
+import sqlite3
 import threading
+import time
 from utils.logger import get_logger
 
 log = get_logger()
@@ -18,88 +26,114 @@ DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
 class RegistryCache:
-    """Persistent JSON-file cache for registry lookup results.
+    """Persistent SQLite-backed cache for registry lookup results.
 
-    Storage format (on disk):
-        {
-            "npm:react": {"isPublic": true, "ts": 1726153200},
-            "pypi:requests": {"isPublic": true, "ts": 1726153200}
-        }
-
-    Thread-safe: all reads/writes go through a lock.
+    Thread-safe within one process (a lock serialises access to one connection);
+    safe across processes because SQLite's WAL mode handles that directly.
     """
 
     def __init__(self, cache_dir: str, ttl_seconds: int = DEFAULT_TTL_SECONDS):
         self._lock = threading.Lock()
         self._ttl = ttl_seconds
-        os.makedirs(cache_dir, exist_ok=True)
-        self._path = os.path.join(cache_dir, "registry_cache.json")
-        self._data: dict[str, dict] = {}
-        self._dirty = False
-        self._load()
+        self._path = os.path.join(cache_dir, "registry_cache.db")
+        self.persistent = True
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            # check_same_thread=False: callers already serialise through self._lock.
+            self._conn = sqlite3.connect(self._path, check_same_thread=False, timeout=30)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+        except (OSError, sqlite3.Error) as e:
+            # A read-only/unwritable cache directory must not fail the scan —
+            # registry lookups just aren't cached between runs.
+            log.warning(f"Registry cache directory is not writable ({e}); caching in memory for this scan only.")
+            self.persistent = False
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, ts INTEGER NOT NULL)"
+        )
+        self._conn.commit()
+        if self.persistent:
+            self._migrate_legacy_json()
 
     # ── Public API ────────────────────────────────────────────────────────
 
-    def get(self, registry: str, name: str) -> bool | None:
-        """Return cached isPublic value, or None if missing/expired."""
+    def get(self, registry: str, name: str):
+        """Return the cached value for (registry, name), or None if missing/expired."""
         key = f"{registry}:{name}"
         with self._lock:
-            entry = self._data.get(key)
-            if entry is None:
+            row = self._conn.execute("SELECT value, ts FROM cache WHERE key = ?", (key,)).fetchone()
+            if row is None:
                 return None
-            if time.time() - entry.get("ts", 0) > self._ttl:
-                # Expired
-                del self._data[key]
-                self._dirty = True
+            value_json, ts = row
+            if time.time() - ts > self._ttl:
+                self._conn.execute("DELETE FROM cache WHERE key = ?", (key,))
+                self._conn.commit()
                 return None
-            return entry["isPublic"]
+            try:
+                return json.loads(value_json)
+            except ValueError:
+                return None
 
-    def set(self, registry: str, name: str, is_public: bool) -> None:
-        """Store a result in the cache (in-memory; call flush() to persist)."""
+    def set(self, registry: str, name: str, value) -> None:
+        """Store a result, committed immediately (SQLite handles its own durability;
+        there is no separate in-memory-dirty stage the way the old JSON cache had)."""
         key = f"{registry}:{name}"
         with self._lock:
-            self._data[key] = {"isPublic": is_public, "ts": int(time.time())}
-            self._dirty = True
+            self._conn.execute(
+                "INSERT INTO cache (key, value, ts) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, ts = excluded.ts",
+                (key, json.dumps(value), int(time.time())),
+            )
+            self._conn.commit()
 
-    def bulk_set(self, results: list[tuple[str, str, bool]]) -> None:
-        """Store multiple results at once: [(registry, name, is_public), ...]."""
+    def bulk_set(self, results) -> None:
+        """Store multiple results at once: [(registry, name, value), ...]."""
+        if not results:
+            return
         now = int(time.time())
+        rows = [(f"{registry}:{name}", json.dumps(value), now) for registry, name, value in results]
         with self._lock:
-            for registry, name, is_public in results:
-                self._data[f"{registry}:{name}"] = {"isPublic": is_public, "ts": now}
-            if results:
-                self._dirty = True
+            self._conn.executemany(
+                "INSERT INTO cache (key, value, ts) VALUES (?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value, ts = excluded.ts",
+                rows,
+            )
+            self._conn.commit()
 
     def flush(self) -> None:
-        """Atomically persist the cache to disk."""
+        """No-op: every set()/bulk_set() already commits. Kept for API compatibility
+        with callers that periodically flush a write-buffered cache."""
+        pass
+
+    def close(self) -> None:
         with self._lock:
-            if not self._dirty:
-                return
-            try:
-                tmp = self._path + ".tmp"
-                with open(tmp, "w") as f:
-                    json.dump(self._data, f)
-                os.replace(tmp, self._path)
-                self._dirty = False
-            except Exception as e:
-                log.warning(f"Failed to persist registry cache: {e}")
+            self._conn.close()
 
     # ── Internal ──────────────────────────────────────────────────────────
 
-    def _load(self) -> None:
-        """Load cache from disk, silently discarding expired entries."""
-        if not os.path.exists(self._path):
+    def _migrate_legacy_json(self) -> None:
+        """One-time import of the old registry_cache.json file, if present."""
+        legacy_path = os.path.join(os.path.dirname(self._path), "registry_cache.json")
+        if not os.path.exists(legacy_path):
             return
         try:
-            with open(self._path, "r") as f:
+            with open(legacy_path, "r") as f:
                 raw = json.load(f)
             now = time.time()
+            rows = []
             for key, entry in raw.items():
-                if now - entry.get("ts", 0) <= self._ttl:
-                    self._data[key] = entry
-            # If we dropped expired entries, mark dirty so next flush cleans the file
-            if len(self._data) != len(raw):
-                self._dirty = True
+                if not isinstance(entry, dict) or now - entry.get("ts", 0) > self._ttl:
+                    continue
+                rows.append((key, json.dumps(entry.get("isPublic")), int(entry.get("ts", now))))
+            if rows:
+                with self._lock:
+                    self._conn.executemany(
+                        "INSERT INTO cache (key, value, ts) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING",
+                        rows,
+                    )
+                    self._conn.commit()
+            os.rename(legacy_path, legacy_path + ".migrated")
+            log.info(f"Migrated {len(rows)} entries from legacy {legacy_path} into SQLite cache.")
         except Exception as e:
-            log.warning(f"Failed to load registry cache (starting fresh): {e}")
-            self._data = {}
+            log.warning(f"Failed to migrate legacy registry cache (ignoring): {e}")

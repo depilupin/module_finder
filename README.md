@@ -142,33 +142,39 @@ registry cache data between container runs.
 ### Option C — HTTP API
 Copy `.env.example` to `.env` and set `MODULE_FINDER_API_KEY` (the CLI and API load it automatically; Docker: `--env-file .env`).
 Full reference (request/response schemas, live event payloads, client examples): **[API.md](API.md)**.
-Frontend contract with TypeScript types: **[REQ_RES.md](REQ_RES.md)** · Before deploying: **[DEPLOY.md](DEPLOY.md)** · Capacity & scaling (raising `MAX_SCANS`): **[INFRA.md](INFRA.md)**.
+Frontend contract with TypeScript types: **[REQ_RES.md](REQ_RES.md)** · Before deploying: **[DEPLOY.md](DEPLOY.md)** · Capacity & scaling (raising `MAX_SCANS`): **[INFRA.md](INFRA.md)** · Scan database (SQLite / Supabase Postgres): **[DATABASE.md](DATABASE.md)**.
 
 ```bash
-MODULE_FINDER_API_KEY=change-me uv run module-finder-api        # http://localhost:8000/docs
-# or: docker run --rm -p 8000:8000 -e MODULE_FINDER_API_KEY=change-me \
+MODULE_FINDER_API_KEY=change-me uv run module-finder-api        # http://localhost:8001/docs
+# or: docker run --rm -p 8001:8001 -e MODULE_FINDER_API_KEY=change-me \
 #       -v $(pwd)/output:/app/output -v $(pwd)/.cache:/app/.cache module-finder module-finder-api
 ```
 
 | Method & path | Purpose |
 |---|---|
-| `POST /scans` | Start a scan. Body: `{"mode": "domain", "target": "example.com"}`, or `{"mode": "alive_hosts" \| "urls", "targets": [...]}`; optional `"parsers": ["js","python",...]`. Returns `202` with the scan `id`. |
-| `GET /scans` · `GET /scans/{id}` | List scans / get one scan's state (`queued`, `running`, `completed`, `failed`, `cancelled`) and summary counts. |
+| `POST /scans` | Queue a scan. Body: `{"mode": "domain", "target": "example.com"}`, or `{"mode": "alive_hosts" \| "urls", "targets": [...]}`; optional `"parsers"`, `"profile"`, `"priority"`, `"max_hours"`, `"client_ref"`. Returns `202` with the scan `id`. Non-public targets are rejected (`422`). |
+| `GET /scans` · `GET /scans/{id}` | List scans (filter by `ids=`/`state=`) / get one scan's state, queue position, live progress and summary. |
 | `GET /scans/{id}/events` | Live progress as Server-Sent Events (`status`, `phase`, `progress`, `error`, `log`). Replays past events; reconnects resume via `Last-Event-ID`. |
 | `GET /scans/{id}/results` | Findings, private packages, and public packages once the scan is `completed` (`409` before that). |
+| `GET /scans/{id}/findings` · `GET /scans/{id}/failures` | Paginated, filtered findings (with facet counts) and failed-file list. |
 | `DELETE /scans/{id}` | Cancel a scan, including its recon tools and parser daemons. |
+| `DELETE /scans/{id}/data` | Delete a finished scan's files immediately. |
+| `GET /health` | Liveness, queue/capacity, and which recon/parser tools are installed. |
 
 ```bash
-ID=$(curl -s -X POST localhost:8000/scans -H "X-API-Key: change-me" -H 'content-type: application/json' \
+ID=$(curl -s -X POST localhost:8001/scans -H "X-API-Key: change-me" -H 'content-type: application/json' \
       -d '{"mode":"domain","target":"example.com"}' | jq -r .id)
-curl -N -H "X-API-Key: change-me" localhost:8000/scans/$ID/events     # live progress
-curl -s -H "X-API-Key: change-me" localhost:8000/scans/$ID/results | jq .summary
+curl -N -H "X-API-Key: change-me" localhost:8001/scans/$ID/events     # live progress
+curl -s -H "X-API-Key: change-me" localhost:8001/scans/$ID/results | jq .summary
 ```
 
-Each scan runs in its own process; results live in `output/api/<id>/`. Settings:
+Each scan runs in its own process. Scan status, the queue and findings are kept in a
+database (SQLite at `output/scanner.db` by default, Postgres via `MODULE_FINDER_DATABASE_URL`
+in production — see [DATABASE.md](DATABASE.md)); result files live in `output/api/<id>/`. Settings:
 `MODULE_FINDER_API_KEY` (unset = no auth — only for local use), `MODULE_FINDER_MAX_SCANS`
-(concurrent scans, default 2; extra requests get `429`), `MODULE_FINDER_API_HOST` /
-`MODULE_FINDER_API_PORT` (default `0.0.0.0:8000`), `MODULE_FINDER_SCANS_DIR`.
+(concurrent scans, default 2; extra requests wait in the queue, and get `429` only when
+`MODULE_FINDER_MAX_QUEUED` is reached), `MODULE_FINDER_API_HOST` /
+`MODULE_FINDER_API_PORT` (default `8001`), `MODULE_FINDER_SCANS_DIR`, and more — see [API.md](API.md).
 Only scan targets you are authorized to test.
 
 ---
@@ -251,6 +257,10 @@ uv run pytest tests/integration/test_brutal.py -v
 
 # Run the full suite (includes environment-dependent integration tests)
 uv run pytest tests/ -v
+
+# Also run the database tests against Postgres (a throwaway database, never production)
+MODULE_FINDER_TEST_POSTGRES_URL='postgresql+psycopg://user:pass@localhost:5432/scratch' \
+  uv run pytest tests/core/test_repository.py -v
 ```
 
 ---

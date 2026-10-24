@@ -488,10 +488,17 @@ class RegistryResolver:
                 self.output_dir, entries, seen_lines=self._private_output_lines
             )
 
-    def enrich(self, result_file: str, on_progress=None):
-        """Read *result_file* (JSONL), resolve isPublic, triage confusion, correlate OSV, rewrite."""
+    def enrich(self, result_file: str, on_progress=None, on_finding=None):
+        """Read *result_file* (JSONL), resolve isPublic, triage confusion, correlate OSV, rewrite.
+
+        on_finding(risk, entry_count), when given, fires once per newly-resolved
+        non-public dependency (live, from worker threads) so a caller can show
+        "findings so far" while registry checks are still running.
+        """
         if on_progress is None:
             on_progress = lambda done, total: None
+        if on_finding is None:
+            on_finding = lambda risk, entry_count: None
 
         # 1. Read all entries
         entries = []
@@ -619,6 +626,7 @@ class RegistryResolver:
                         {**entry, "isPublic": False, "classification": risk, "confusionRisk": risk}
                         for entry in group
                     ])
+                    on_finding(risk, len(group))
                 # Never cache inconclusive results: a transient outage must not hide
                 # findings on later runs.
                 if cacheable:
