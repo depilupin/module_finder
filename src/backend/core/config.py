@@ -7,10 +7,10 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _DEFAULT_CONFIG = {
     "subfinder": {"threads": 10, "max_time_minutes": 60},
-    "httpx": {"threads": 50, "timeout_hours": 2},
-    "katana": {"concurrency": 10, "parallelism": 5, "depth": 3, "crawl_duration": "6h"},
-    "checker": {"threads": 50, "timeout": 10},
-    "extractor": {"max_workers": 50, "node_pool_size": 15, "network_timeout": 30},
+    "httpx": {"threads": 30, "timeout_hours": 2},
+    "katana": {"concurrency": 5, "parallelism": 3, "depth": 3, "crawl_duration": "6h"},
+    "checker": {"threads": 30, "timeout": 10},
+    "extractor": {"max_workers": 25, "node_pool_size": 6, "python_pool_size": 3, "php_pool_size": 2, "java_pool_size": 2, "network_timeout": 30},
     "limits": {"max_hosts": 2000, "max_files": 100000},
 }
 

@@ -20,6 +20,7 @@ use os.setpgrp()/os.killpg(), which don't exist on Windows.
 
 import asyncio
 import json
+import logging
 import multiprocessing
 import os
 import re
@@ -31,6 +32,8 @@ import threading
 import time
 import uuid
 from typing import Literal
+
+log = logging.getLogger("module_finder.api")
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from contextlib import asynccontextmanager
@@ -86,6 +89,21 @@ async def _lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Module Finder API", version="1.0", dependencies=[Depends(require_api_key)], lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def _log_requests(request, call_next):
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration = (time.perf_counter() - start) * 1000
+    if request.url.path != "/health":
+        if response.status_code >= 500:
+            log.error("%s %s -> %s (%.1fms)", request.method, request.url.path, response.status_code, duration)
+        elif response.status_code >= 400:
+            log.warning("%s %s -> %s (%.1fms)", request.method, request.url.path, response.status_code, duration)
+        else:
+            log.info("%s %s -> %s (%.1fms)", request.method, request.url.path, response.status_code, duration)
+    return response
 
 
 # ── Response envelope: api_version on every JSON object response ────────────
@@ -257,6 +275,7 @@ def _launch(scan_id):
     proc.start()
     with _processes_lock:
         _processes[scan_id] = proc
+    log.info("Spawned worker process pid=%s for scan %s", proc.pid, scan_id)
 
 
 # Dispatch and the running-scan check both decide which scans are alive; holding
@@ -394,6 +413,9 @@ def create_scan(req: ScanRequest):
     store.ensure_scan_dir(scan_id)
     status = repo.create_scan(scan_id, req.mode, req.model_dump(), priority=req.priority,
                               client_ref=req.client_ref)
+    target_info = req.target or (req.targets[0] if req.targets else "")
+    log.info("Scan accepted & queued: id=%s mode=%s target=%s priority=%s profile=%s",
+             scan_id, req.mode, target_info, req.priority, req.profile or "standard")
     _dispatch_pending()  # starts immediately if a slot is free; otherwise waits for the supervisor
     return _public_status(repo.get(status["id"]) or status)
 
@@ -494,6 +516,7 @@ def scan_failures(scan_id: str, offset: int = 0, limit: int = 50):
 @app.delete("/scans/{scan_id}")
 def cancel_scan(scan_id: str):
     status = _public_status(_status_or_404(scan_id))
+    log.info("Cancel requested for scan %s (current state=%s)", scan_id, status.get("state"))
     if status.get("state") in database.TERMINAL_STATES:
         return status
     _terminate(scan_id, status)
@@ -502,6 +525,7 @@ def cancel_scan(scan_id: str):
         # The process is gone (we just waited for it) but it didn't get to write
         # its own "cancelled" status — most likely it was still queued.
         final = _repo().update(scan_id, state="cancelled", finished_at=time.time())
+    log.info("Scan %s state after cancel: %s", scan_id, (final or {}).get("state"))
     return final
 
 

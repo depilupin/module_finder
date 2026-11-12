@@ -120,6 +120,7 @@ max_scans ≈ min( 0.8 × RAM_GB / per_scan_GB ,  vCPU / per_scan_vCPU )
 
 | Host | Default profile (2.5 GB, 1.5 vCPU) | Lean profile (1 GB, 0.75 vCPU) |
 |---|---|---|
+| 8 GB / 2 vCPU (Hostinger KVM 2) | **2** | 2 |
 | 6 GB / 4 vCPU (the dev box) | **2** | 4 |
 | 16 GB / 8 vCPU | 5 | 10 |
 | 64 GB / 16 vCPU | 10 | 20 |

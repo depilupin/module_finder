@@ -425,7 +425,7 @@ without them.
   `result_expires_at` (change 11).
 - Send a `client_ref` with every new scan (change 14).
 
-**Console (`threadscan-app/src/console`)**
+**Console (`threadscan-frontend/src/console`)**
 - **Ongoing scans:** show the current phase and the counts from `progress`, and
   the queue position while waiting.
 - **Scan page:** show the phases as steps, with done/total for parsing and

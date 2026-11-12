@@ -8,14 +8,14 @@
   },
   "httpx": {
     "_comment": "Phase 1: Verifying alive subdomains using httpx-toolkit.",
-    "threads": 50,
+    "threads": 30,
     "_timeout_hours_info": "Wall-clock cap on the subfinder | httpx pipe (httpx has no native overall-duration flag).",
     "timeout_hours": 2
   },
   "katana": {
     "_comment": "Phase 2: Spidering/Crawling for paths.",
-    "concurrency": 10,
-    "parallelism": 5,
+    "concurrency": 5,
+    "parallelism": 3,
     "depth": 3,
     "_js_crawl_info": "Parse endpoints inside JS files (-jc) so lazily loaded chunks and source maps are discovered.",
     "js_crawl": true,
@@ -24,17 +24,20 @@
   },
   "checker": {
     "_comment": "Phase 3: Root file discovery (package.json / package-lock.json).",
-    "threads": 50,
+    "threads": 30,
     "timeout": 10,
     "_probe_spa_info": "Detect catch-all (SPA) hosts; their manifest hits are verified against the catch-all body instead of trusted blindly.",
     "probe_spa": true
   },
   "extractor": {
-    "_comment": "Phase 4: Parallel AST Parsing and Network Downloading.",
+    "_comment": "Phase 4: Parallel AST Parsing and Network Downloading (Tuned for 2 vCPU / 8 GB RAM VPS).",
     "_max_workers_info": "Max concurrent Python network threads downloading files.",
-    "max_workers": 50,
-    "_node_pool_size_info": "Max persistent Node.js IPC daemons (Keep this <= 15 to prevent high RAM/CPU usage).",
-    "node_pool_size": 15,
+    "max_workers": 25,
+    "_node_pool_size_info": "Max persistent Node.js IPC daemons (optimal for 2 vCPU).",
+    "node_pool_size": 6,
+    "python_pool_size": 3,
+    "php_pool_size": 2,
+    "java_pool_size": 2,
     "_network_timeout_info": "Timeout in seconds for all Python network requests.",
     "network_timeout": 30,
     "_ast_timeout_info": "Wall-clock seconds for one Python/PHP/Java AST daemon round-trip before the daemon is replaced.",

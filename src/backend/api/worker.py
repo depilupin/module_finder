@@ -113,6 +113,7 @@ class _ProgressTracker:
             self.phase = phase_key
             self.mark_progress()
             self._flush(force=True)
+        logging.getLogger("module_finder").info("Scan %s entered phase: %s", self.scan_id, phase_key)
         self.events.emit("phase", name=phase_key)
 
     def on_count(self, **kwargs):
@@ -220,6 +221,9 @@ def run_scan(scan_id):
 
         repo.update(scan_id, state="running", pid=os.getpid(), started_at=time.time())
         events.emit("status", state="running")
+        log = logging.getLogger("module_finder")
+        log.info("Scan %s started [mode=%s, target=%s, profile=%s]",
+                 scan_id, request.get("mode"), request.get("target") or (request.get("targets") or [])[:2], request.get("profile", "standard"))
 
         config = apply_profile(load_config(), request.get("profile"))
         if request.get("parsers"):
@@ -267,16 +271,20 @@ def run_scan(scan_id):
         fields.update(_retention_fields(finished_at))
         repo.update(scan_id, **fields)
         events.emit("status", state="completed", summary=summary, partial=fields["partial"])
+        log.info("Scan %s completed successfully. Summary: %s", scan_id, summary)
     except ScanCancelled:
         finished_at = time.time()
         repo.update(scan_id, state="cancelled", finished_at=finished_at, **_retention_fields(finished_at))
         events.emit("status", state="cancelled")
+        logging.getLogger("module_finder").warning("Scan %s was cancelled", scan_id)
     except BaseException as e:  # noqa: BLE001 — record every failure for the API
         exit_code = 1
         finished_at = time.time()
         code, message = _classify_failure(e)
         if code == "internal":
             logging.getLogger("module_finder").exception("Scan %s failed with an unexpected error", scan_id)
+        else:
+            logging.getLogger("module_finder").error("Scan %s failed: %s (code=%s)", scan_id, message, code)
         fields = {"state": "failed", "finished_at": finished_at, "error": message, "error_code": code}
         fields.update(_retention_fields(finished_at))
         repo.update(scan_id, **fields)
