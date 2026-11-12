@@ -3,7 +3,18 @@
 All notable changes to Module Finder are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased] — 2026-10-24 — database storage
+## [Unreleased] — 2026-11-13 — Dockerization & CI/CD deployment
+
+### Added
+
+- **Automated CI/CD Workflow (`.github/workflows/deploy.yml`)**:
+  - Automatically triggers on `push` to `main` when scanner source files or deployment manifests change.
+  - Builds multi-stage production Docker image and publishes it to GitHub Container Registry (GHCR) (`ghcr.io/<repo>:latest`).
+  - Automatically SSHes into the Hostinger VPS to pull the updated image and restart the `module-finder-api` container via Docker Compose.
+- **`DOCKER_SETUP.md`**: Complete deployment guide explaining the multi-language container architecture (Node.js, PHP, Java JDK, Go recon tools), persistent volume mounts (`output/`, `.cache/`), environment variables, and standalone API verification.
+- **Brand normalization**: Updated remaining references from Thread Security to ThreadScan.
+
+## 2026-10-24 — database storage
 
 Scan state moves from per-scan JSON files to a SQL database, so the API stays
 fast as scan history grows.

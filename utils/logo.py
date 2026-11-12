@@ -73,7 +73,7 @@ def show_logo():
     )
 
     console.print(cap_table)
-    console.print("[dim]Developed for Thread Security™. Confidential & proprietary enterprise intelligence framework.[/dim]\n")
+    console.print("[dim]Developed for ThreadScan™. Confidential & proprietary enterprise intelligence framework.[/dim]\n")
 
 print_logo = show_logo
 display_banner = show_logo

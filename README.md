@@ -1,6 +1,8 @@
 # Module Finder v2.5 (Enterprise Edition)
 
-**Module Finder v2.5** is a high-performance, zero-disk I/O recon and client-side dependency extraction framework. Developed exclusively for **Thread Security™**, it acts as an ultra-fast crawler, multi-language AST parser, and software supply chain intelligence engine. It discovers exposed module dependencies, source maps, framework annotations, root configuration files, dependency confusion opportunities, and known CVEs across distributed infrastructure.
+**Module Finder v2.5** is a high-performance, zero-disk I/O recon and client-side dependency extraction framework. Developed exclusively for **ThreadScan™**, it acts as an ultra-fast crawler, multi-language AST parser, and software supply chain intelligence engine. It discovers exposed module dependencies, source maps, framework annotations, root configuration files, dependency confusion opportunities, and known CVEs across distributed infrastructure.
+
+For production deployment and Docker containerization guides, see [DOCKER_SETUP.md](DOCKER_SETUP.md) and [DEPLOY.md](DEPLOY.md). Dedicated VPS Compose setup is in [`vps-deploy/`](../vps-deploy/README.md).
 
 Unlike traditional security scanners that download files to disk and parse them sequentially, Module Finder v2.5 leverages an asynchronous IPC pipeline, multi-language hot daemon pooling, lossless Base64 chunking, a resilient 3-stage network guard, and a 4-tier Dependency Confusion triage engine—operating entirely in memory.
 
@@ -266,4 +268,4 @@ MODULE_FINDER_TEST_POSTGRES_URL='postgresql+psycopg://user:pass@localhost:5432/s
 ---
 
 > **Confidentiality Notice:**  
-> *This software is a proprietary product developed for Thread Security™. Licensed for authorized enterprise security assessments. Unauthorized reproduction, distribution, or reverse engineering is strictly prohibited.*
+> *This software is a proprietary product developed for ThreadScan™. Licensed for authorized enterprise security assessments. Unauthorized reproduction, distribution, or reverse engineering is strictly prohibited.*
