@@ -3,6 +3,16 @@ const path = require("path");
 const { parseModule, parseScript } = require("meriyah");
 const { extractDependencies } = require("./js_version_extractor.js");
 
+let _oxcParseSync = null;
+try {
+  // Optional Rust N-API ESTree parser (10x-20x faster than JS Meriyah when installed)
+  _oxcParseSync = require("oxc-parser").parseSync;
+} catch (_) {
+  _oxcParseSync = null;
+}
+
+const _ESM_HINT_RE = /\b(?:import|export)\b/;
+
 /**
  * Regex-based fallback scanner that builds AST nodes for the 9 target patterns
  * when strict AST parsers fail due to malformed, obfuscated, or mixed ESM/sloppy syntax.
@@ -149,13 +159,8 @@ const STRICT_SEMVER_REGEX = /^\d+\.\d+(\.\d+)?(-[a-zA-Z0-9.-]+)?$/;
  * @param {string} sourceUrl  - Original URL of the file
  * @param {string} depType    - Type field for JSONL ("js", "source", etc.)
  */
-function parseJS(base64Source, sourceUrl, depType) {
-  let source;
-  try {
-    source = Buffer.from(base64Source, 'base64').toString('utf-8');
-  } catch (e) {
-    source = "";
-  }
+function parseJSSource(source, sourceUrl, depType) {
+  if (!source) return;
 
   // Handle HTML document downloads (e.g. 404/500 pages saved as .js)
   if (/^\s*<(?:!DOCTYPE|html|head|body|div)/i.test(source)) {
@@ -175,32 +180,86 @@ function parseJS(base64Source, sourceUrl, depType) {
     }
   }
 
-  // Sanitize source code
-  const cleanSource = source.replace(/^#!.*/, "").replace(/<!--[\s\S]*?-->/g, "");
+  // Avoid allocating a second full copy of large bundles when nothing needs stripping
+  let cleanSource = source;
+  if (cleanSource.startsWith("#!")) {
+    cleanSource = cleanSource.replace(/^#!.*/, "");
+  }
+  if (cleanSource.includes("<!--")) {
+    cleanSource = cleanSource.replace(/<!--[\s\S]*?-->/g, "");
+  }
 
-  // Common options shared across all parse strategies
+  // Collect comments during Meriyah's single tokenization pass (avoids an expensive
+  // second multi-MB regex scan over the whole bundle and prevents false matches on "https://").
+  const collectedComments = [];
+  const onComment = (type, value) => {
+    if (type === "MultiLine") {
+      collectedComments.push("/*" + value + "*/");
+    } else {
+      collectedComments.push("//" + value);
+    }
+  };
+
+  // Common options shared across all parse strategies.
+  // loc: false cuts Meriyah AST memory & parse CPU by ~30% (line numbers aren't emitted).
   const common = {
-    loc: true,          // line numbers only; ranges/raw are unused and cost memory
+    loc: false,
     next: true,         // stage-3 proposals
     jsx: true,          // JSX support
     globalReturn: true, // allow top-level return (scripts/CommonJS)
+    onComment,
   };
 
-  const strategies = [
-    {
-      name: "module-loose",
-      fn: () => parseModule(cleanSource, { ...common, module: true, webcompat: true }),
-    },
-    {
-      name: "script-loose",
-      fn: () => parseScript(cleanSource, { ...common, module: false, webcompat: true }),
-    },
-  ];
+  const preferModule = _ESM_HINT_RE.test(cleanSource);
+  const strategies = [];
+
+  if (_oxcParseSync) {
+    strategies.push({
+      name: "oxc-native",
+      fn: () => {
+        const res = _oxcParseSync("bundle.jsx", cleanSource, {
+          sourceType: preferModule ? "module" : "unambiguous",
+        });
+        if (!res || !res.program || (res.errors && res.errors.length > 0)) {
+          throw new Error("oxc parse error");
+        }
+        const program = typeof res.program === "string" ? JSON.parse(res.program) : res.program;
+        if (!program || program.type !== "Program" || !Array.isArray(program.body)) {
+          throw new Error("unexpected oxc AST shape");
+        }
+        if (Array.isArray(res.comments)) {
+          for (const c of res.comments) {
+            if (c && typeof c.value === "string") {
+              collectedComments.push(c.type === "Block" ? "/*" + c.value + "*/" : "//" + c.value);
+            }
+          }
+        }
+        return program;
+      },
+    });
+  }
+
+  const modStrat = {
+    name: "module-loose",
+    fn: () => parseModule(cleanSource, { ...common, module: true, webcompat: true }),
+  };
+  const scriptStrat = {
+    name: "script-loose",
+    fn: () => parseScript(cleanSource, { ...common, module: false, webcompat: true }),
+  };
+  // Try parseScript FIRST when the bundle has no `import`/`export` keywords, avoiding a
+  // full 2x parse penalty on classic/UMD/Webpack sloppy-mode bundles.
+  if (preferModule) {
+    strategies.push(modStrat, scriptStrat);
+  } else {
+    strategies.push(scriptStrat, modStrat);
+  }
 
   let ast = null;
   let usedStrategy = null;
 
   for (const strategy of strategies) {
+    collectedComments.length = 0;
     try {
       ast = strategy.fn();
       usedStrategy = strategy.name;
@@ -210,15 +269,17 @@ function parseJS(base64Source, sourceUrl, depType) {
     }
   }
 
-  // If Meriyah parsers fail (e.g. due to syntax errors or mixed ESM/sloppy code), use fallback AST scanner
+  // If AST parsers fail (e.g. due to syntax errors or mixed ESM/sloppy code), use fallback AST scanner
   if (!ast) {
     usedStrategy = "fallback-regex";
+    collectedComments.length = 0;
     ast = fallbackScan(cleanSource);
   }
 
-  // Extract license comments globally and search for JS Maps
+  // Extract license comments and search for JS Maps.
+  // When AST parsing succeeded, `collectedComments` already holds every real JS comment
+  // from tokenization; only fall back to regex scanning when `fallbackScan` was used.
   const licenseDeps = [];
-  const commentRegex = /(?:\/\*[\s\S]*?\*\/)|(?:\/\/[^\r\n]*)/g;
   let sawSourceMapComment = false;
 
   function emitSourceMapDiscovery(comment) {
@@ -240,16 +301,13 @@ function parseJS(base64Source, sourceUrl, depType) {
     }
   }
 
-  let match;
-  while ((match = commentRegex.exec(source)) !== null) {
-    const comment = match[0];
-
+  function processComment(comment) {
     // JS Map Extraction
     if (comment.includes("sourceMappingURL")) emitSourceMapDiscovery(comment);
 
     // License Extraction
     if (!comment.startsWith("/*!") && !comment.includes("@license") && !comment.includes("@preserve")) {
-      continue;
+      return;
     }
     const nameVerRegex = /(@?[a-zA-Z][a-zA-Z0-9_\-\.\@\/]{1,})\s*(?:v|version\s+|@version\s+|@)?(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9\.]+)?)/ig;
     let nvMatch;
@@ -284,6 +342,18 @@ function parseJS(base64Source, sourceUrl, depType) {
     }
   }
 
+  if (usedStrategy !== "fallback-regex") {
+    for (let i = 0; i < collectedComments.length; i++) {
+      processComment(collectedComments[i]);
+    }
+  } else {
+    const commentRegex = /(?:\/\*[\s\S]*?\*\/)|(?:\/\/[^\r\n]*)/g;
+    let match;
+    while ((match = commentRegex.exec(source)) !== null) {
+      processComment(match[0]);
+    }
+  }
+
   // Many builds ship "hidden" source maps (no sourceMappingURL comment). Probe the
   // conventional sibling location once per bundle.
   if (!sawSourceMapComment && depType === "js" && sourceUrl && /^https?:/i.test(sourceUrl)) {
@@ -300,6 +370,51 @@ function parseJS(base64Source, sourceUrl, depType) {
     }
   }
 
+  // Static lazy-chunk discovery (no headless browser needed):
+  // 1) Next.js _buildManifest.js / _next/static/chunks/*.js references
+  // 2) Webpack runtime chunk hash maps ({0:"a1b2c3",1:"d4e5f6"}[e] + ".js")
+  if (sourceUrl && /^https?:/i.test(sourceUrl)) {
+    try {
+      const discoveredChunks = new Set();
+      const base = new URL(sourceUrl);
+
+      // Next.js static chunks (e.g. "static/chunks/pages/admin-3f8a.js" or "/_next/static/chunks/...")
+      const nextChunkRe = /["']((?:\/_next\/)?static\/chunks\/[^"'\s<>]+\.(?:js|mjs|cjs))["']/g;
+      let cm;
+      while ((cm = nextChunkRe.exec(source)) !== null && discoveredChunks.size < 200) {
+        let p = cm[1];
+        if (!p.startsWith("/")) p = "/_next/" + p;
+        try {
+          discoveredChunks.add(new URL(p, base.origin).href);
+        } catch (_) {}
+      }
+
+      // Webpack chunk map: ({0:"vendor",1:"admin"}[e]||e) + "." + {0:"abc12345",1:"def67890"}[e] + ".js"
+      const pubMatch = /\.__webpack_require__\.p\s*=\s*["']([^"']+)["']|\b\w\.p\s*=\s*["']([^"']*\/)["']/.exec(source);
+      const pubBase = pubMatch ? (pubMatch[1] || pubMatch[2]) : base.pathname.replace(/[^/]+$/, "");
+      const wpMapRe = /\{((?:\s*(?:["']?\w+["']?)\s*:\s*["'][a-f0-9]{6,20}["']\s*,?){2,})\}\s*\[\s*\w+\s*\]\s*\+\s*["'](?:\.chunk)?\.js["']/gi;
+      let wm;
+      while ((wm = wpMapRe.exec(source)) !== null && discoveredChunks.size < 200) {
+        const pairRe = /["']?(\w+)["']?\s*:\s*["']([a-f0-9]{6,20})["']/gi;
+        let pm;
+        while ((pm = pairRe.exec(wm[1])) !== null && discoveredChunks.size < 200) {
+          const chunkFile = `${pm[1]}.${pm[2]}.js`;
+          try {
+            discoveredChunks.add(new URL(pubBase + chunkFile, base).href);
+          } catch (_) {}
+        }
+      }
+
+      for (const chunkUrl of discoveredChunks) {
+        if (chunkUrl !== sourceUrl) {
+          console.log(JSON.stringify({ type: "_js_discovery", url: chunkUrl, speculative: true }));
+        }
+      }
+    } catch (_) {
+      // ignore chunk extraction errors
+    }
+  }
+
   if (ast && licenseDeps.length > 0) {
     if (ast.body && Array.isArray(ast.body)) {
       ast.body.push(...licenseDeps);
@@ -310,6 +425,16 @@ function parseJS(base64Source, sourceUrl, depType) {
 
   // Pass directly in memory! No JSON to disk.
   extractDependencies(ast, null, sourceUrl, depType, source);
+}
+
+function parseJS(base64Source, sourceUrl, depType) {
+  let source;
+  try {
+    source = Buffer.from(base64Source, "base64").toString("utf-8");
+  } catch (e) {
+    source = "";
+  }
+  parseJSSource(source, sourceUrl, depType);
 }
 
 // --- CLI entry point ---
@@ -329,7 +454,19 @@ if (require.main === module) {
     rl.on("line", (line) => {
       if (!line.trim()) return;
       try {
-        if (line.startsWith("CHUNK|")) {
+        if (line.startsWith("EXECUTE_FILE|")) {
+          // Format: EXECUTE_FILE|sourceUrl|depType|filePath
+          const withoutPrefix = line.slice("EXECUTE_FILE|".length);
+          const lastPipe = withoutPrefix.lastIndexOf("|");
+          const filePath = withoutPrefix.slice(lastPipe + 1);
+          const header = withoutPrefix.slice(0, lastPipe);
+          const headerPipe = header.lastIndexOf("|");
+          const sourceUrl = header.slice(0, headerPipe);
+          const depType = header.slice(headerPipe + 1);
+          const source = fs.readFileSync(filePath, "utf-8");
+          parseJSSource(source, sourceUrl, depType);
+          console.log("IPC_DONE");
+        } else if (line.startsWith("CHUNK|")) {
           // Format: CHUNK|sourceUrl|depType|base64Chunk
           // sourceUrl may contain '|', so locate the chunk using the last two '|' chars
           // (depType and base64 data never contain '|').

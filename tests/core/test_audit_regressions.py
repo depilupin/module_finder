@@ -195,3 +195,80 @@ def test_reporter_preserves_composer_and_maven_coordinates_and_skips_stdlib(tmp_
     assert data["java_packages"][0]["dependency"] == "org.springframework:spring-core"
     private = json.loads((tmp_path / "private.json").read_text())
     assert private == [{"endpoint": "a.js", "package": "ws"}]
+
+
+# ─── Second-pass audit regressions ────────────────────────────────────────────
+
+def test_target_guard_blocks_cgnat_and_alibaba_imds(monkeypatch):
+    from utils.target_guard import BlockedTarget, check_host
+    monkeypatch.setenv("MODULE_FINDER_ALLOW_PRIVATE_TARGETS", "false")
+    with patch("utils.target_guard.resolve_all", return_value={"100.100.100.200"}):
+        try:
+            check_host("imds.example.com")
+            raise AssertionError("expected BlockedTarget for 100.100.100.200")
+        except BlockedTarget:
+            pass
+    with patch("utils.target_guard.resolve_all", return_value={"::ffff:100.64.0.1"}):
+        try:
+            check_host("cgnat6.example.com")
+            raise AssertionError("expected BlockedTarget for ::ffff:100.64.0.1")
+        except BlockedTarget:
+            pass
+
+
+@patch("src.backend.core.registry_resolver.registry_check", return_value=False)
+def test_weak_evidence_cache_does_not_downgrade_later_manifest_finding(mock_check, tmp_path):
+    rf1 = tmp_path / "r1.jsonl"
+    _write_jsonl(rf1, [
+        {"type": "js", "filename": "a.js", "dependency": "acme-internal", "version": "1.0.0", "evidence": ["LICENSE"]},
+    ])
+    _make_resolver(tmp_path).enrich(str(rf1))
+    assert _read_jsonl(rf1)[0]["confusionRisk"] == "NOT_FOUND_WEAK_EVIDENCE"
+
+    rf2 = tmp_path / "r2.jsonl"
+    _write_jsonl(rf2, [
+        {"type": "package_json", "filename": "package.json", "dependency": "acme-internal", "version": "1.0.0",
+         "evidence": ["PACKAGE_JSON"]},
+    ])
+    _make_resolver(tmp_path).enrich(str(rf2))
+    assert _read_jsonl(rf2)[0]["confusionRisk"] == "UNCLAIMED_PUBLIC"
+
+
+@patch("src.backend.core.registry_resolver.registry_get_json")
+def test_wordpress_plugin_and_theme_do_not_collide_in_cache(mock_get_json, tmp_path):
+    def _fake_wp(url, timeout=10):
+        if "/plugins/" in url:
+            return 404, {"error": "Plugin not found."}
+        return 200, {"name": "Astra", "slug": "astra"}
+
+    mock_get_json.side_effect = _fake_wp
+    rf = tmp_path / "wp.jsonl"
+    _write_jsonl(rf, [
+        {"type": "wp_theme", "filename": "style.css", "dependency": "astra", "version": "4.0"},
+        {"type": "wp_plugin", "filename": "readme.txt", "dependency": "astra", "version": "1.0"},
+    ])
+    _make_resolver(tmp_path).enrich(str(rf))
+    by_type = {e["type"]: e["isPublic"] for e in _read_jsonl(rf)}
+    assert by_type == {"wp_theme": True, "wp_plugin": False}
+
+
+def test_recon_service_forwards_budget_and_continues_when_katana_empty(tmp_path, mocker):
+    from src.backend.core.discovery_budget import DiscoveryBudget
+    from src.backend.services.recon.service import ReconService
+
+    budget = DiscoveryBudget(max_hosts=5)
+    find_subs = mocker.patch("src.backend.services.recon.service.find_alive_subdomains", return_value=3)
+    enum_paths = mocker.patch("src.backend.services.recon.service.enumerate_paths", return_value=0)
+
+    svc = ReconService()
+    svc.initialize({})
+    res = svc.execute({
+        "mode": "1",
+        "target": "example.com",
+        "alive_file": str(tmp_path / "alive.txt"),
+        "paths_file": str(tmp_path / "paths.txt"),
+        "budget": budget,
+    })
+    assert res["success"] is True
+    assert find_subs.call_args.kwargs["budget"] is budget
+    assert enum_paths.call_args.kwargs["budget"] is budget

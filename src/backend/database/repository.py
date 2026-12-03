@@ -98,12 +98,12 @@ class ScanRepository:
             conn.execute(update(scans).where(scans.c.id == scan_id).values(**fields))
         return self.get(scan_id)
 
-    def list_recent(self, limit=50, states=None):
+    def list_recent(self, limit=50, states=None, include_request=False):
         query = select(scans).order_by(scans.c.updated_at.desc()).limit(limit)
         if states:
             query = query.where(scans.c.state.in_(states))
         with self.engine.connect() as conn:
-            return [self._status(r) for r in conn.execute(query)]
+            return [self._status(r, include_request=include_request) for r in conn.execute(query)]
 
     def list_by_ids(self, ids, states=None):
         """The given scans, in the given order; unknown ids are skipped."""
@@ -150,6 +150,17 @@ class ScanRepository:
                 return scan_id
         return None
 
+    def cancel_if_queued(self, scan_id):
+        """Atomically move a queued scan to 'cancelled'. Returns True if it was cancelled."""
+        now = time.time()
+        with self.engine.begin() as conn:
+            result = conn.execute(
+                update(scans)
+                .where(scans.c.id == scan_id, scans.c.state == "queued")
+                .values(state="cancelled", finished_at=now, updated_at=now)
+            )
+        return result.rowcount == 1
+
     def finished_before(self, cutoff):
         query = select(scans.c.id).where(scans.c.state.in_(TERMINAL_STATES), scans.c.finished_at < cutoff)
         with self.engine.connect() as conn:
@@ -178,6 +189,43 @@ class ScanRepository:
             conn.execute(delete(findings).where(findings.c.scan_id == scan_id))
             for start in range(0, len(values), 1000):
                 conn.execute(insert(findings), values[start:start + 1000])
+
+    def replace_findings_from_jsonl(self, scan_id, jsonl_path, batch_size=1000):
+        """Stream findings from a JSONL file into SQL in fixed-size batches (O(batch_size) RAM)."""
+        import json
+
+        with self.engine.begin() as conn:
+            conn.execute(delete(findings).where(findings.c.scan_id == scan_id))
+            if not jsonl_path or not os.path.exists(jsonl_path):
+                return
+            batch = []
+            rank = 0
+            with open(jsonl_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    batch.append({
+                        "scan_id": scan_id,
+                        "rank": rank,
+                        "dependency": str(row.get("dependency") or ""),
+                        "risk_tier": str(row.get("riskTier") or "").upper(),
+                        "classification": str(row.get("classification") or "").upper(),
+                        "risk_score": int(row.get("riskScore") or 0),
+                        "data": row,
+                    })
+                    rank += 1
+                    if len(batch) >= batch_size:
+                        conn.execute(insert(findings), batch)
+                        batch.clear()
+            if batch:
+                conn.execute(insert(findings), batch)
 
     def findings_page(self, scan_id, tier=None, classification=None, q=None, offset=0, limit=50):
         """Filter + paginate a scan's findings. Returns {total, items, facets}."""

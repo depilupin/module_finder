@@ -153,6 +153,7 @@ def extract_dependencies_from_package_lock_json(package_lock_url, output_file, t
     finally:
         if file_lock: file_lock.release()
 
+
 _NPM_NAME_RE = re.compile(r"(?:@[A-Za-z0-9][\w.~-]*/)?[A-Za-z0-9][\w.~-]*")
 
 
@@ -342,16 +343,64 @@ def extract_dependencies_from_har(har_url, output_file, tmp_dir, file_lock, time
         if file_lock: file_lock.release()
 
 
+_SOURCES_KEY_RE = re.compile(r'"sources"\s*:\s*\[')
+
+
+def _extract_sources_from_map_text(raw: str) -> list:
+    """Extract only the `"sources": [...]` array(s) from a source map without parsing
+    huge `"mappings"` or `"sourcesContent"` fields into Python objects."""
+    if not raw or '"sources"' not in raw:
+        return []
+    sources = []
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        m = _SOURCES_KEY_RE.search(raw, pos)
+        if not m:
+            break
+        arr_start = m.end() - 1
+        try:
+            arr, end_pos = decoder.raw_decode(raw, arr_start)
+        except ValueError:
+            pos = m.end()
+            continue
+        if isinstance(arr, list):
+            sources.extend(arr)
+        pos = max(end_pos, m.end())
+    return sources
+
+
+_MAP_ALLOWED_CONTENT_TYPES = (
+    "application/json",
+    "text/json",
+    "text/plain",
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/sourcemap",
+    "application/x-sourcemap",
+    "application/javascript",
+    "text/javascript",
+    "application/x-javascript",
+)
+
+
 def extract_dependencies_from_js_map(js_map_url, output_file, tmp_dir, file_lock, timeout=30):
-    js_map = in_memory_fetch(js_map_url, timeout=timeout, silent=True, as_json=True)
-    if not js_map or not isinstance(js_map, dict):
+    raw = in_memory_fetch(
+        js_map_url,
+        timeout=timeout,
+        silent=True,
+        as_json=False,
+        allowed_content_types=_MAP_ALLOWED_CONTENT_TYPES,
+    )
+    if not raw or not isinstance(raw, str):
+        return
+    if not raw.lstrip()[:1] == "{":
         return
 
-    sources = list(js_map.get("sources") or [])
-    # Indexed maps (sections) nest their own sources
-    for section in js_map.get("sections") or []:
-        if isinstance(section, dict) and isinstance(section.get("map"), dict):
-            sources.extend(section["map"].get("sources") or [])
+    sources = _extract_sources_from_map_text(raw)
+    del raw
+    if not sources:
+        return
 
     seen = set()
     rows = []
@@ -386,3 +435,185 @@ def extract_dependencies_from_js_map(js_map_url, output_file, tmp_dir, file_lock
             f.writelines(rows)
     finally:
         if file_lock: file_lock.release()
+
+
+_YARN_HEADER_RE = re.compile(r'^"?((?:@[^/@\s]+/)?[^/@\s":]+)@')
+_YARN_VERSION_RE = re.compile(r'^\s+version[:\s]+["\']?([^"\'\s]+)["\']?')
+_PNPM_PKG_RE = re.compile(r"""^\s+['"]?/?((?:@[^/@\s'"]+/)?[^/@\s'"]+)[@/]([0-9][^/\s('":]+)""")
+_NPMRC_SCOPE_REG_RE = re.compile(r"^\s*(@[a-z0-9._~-]+):registry\s*=\s*(\S+)", re.IGNORECASE)
+
+
+def _write_rows(rows, output_file, file_lock):
+    if not rows:
+        return
+    if file_lock:
+        file_lock.acquire()
+    try:
+        with open(output_file, "a", encoding="utf-8") as f:
+            f.writelines(rows)
+    finally:
+        if file_lock:
+            file_lock.release()
+
+
+def extract_dependencies_from_yarn_lock(url, output_file, file_lock, timeout=30):
+    data = in_memory_fetch(url, timeout=timeout, silent=True)
+    if not data or data.lstrip()[:200].lower().startswith(("<!doctype", "<html")):
+        return
+    seen = set()
+    rows = []
+    current_pkg = None
+    for line in data.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        if not line[0].isspace():
+            m = _YARN_HEADER_RE.match(line)
+            current_pkg = m.group(1) if m else None
+            continue
+        if current_pkg:
+            vm = _YARN_VERSION_RE.match(line)
+            if vm:
+                ver = vm.group(1)
+                key = (current_pkg, ver)
+                if key not in seen:
+                    seen.add(key)
+                    rows.append(json.dumps({
+                        "type": "package_lock",
+                        "filename": url,
+                        "sourceEndpoint": url,
+                        "dependency": current_pkg,
+                        "version": ver,
+                        "versionSource": "manifest",
+                        "confidence": 1.0,
+                        "evidence": ["YARN_LOCK"],
+                    }) + "\n")
+                current_pkg = None
+    _write_rows(rows, output_file, file_lock)
+
+
+def extract_dependencies_from_pnpm_lock(url, output_file, file_lock, timeout=30):
+    data = in_memory_fetch(url, timeout=timeout, silent=True)
+    if not data or data.lstrip()[:200].lower().startswith(("<!doctype", "<html")):
+        return
+    seen = set()
+    rows = []
+    in_packages = False
+    for line in data.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not line[0].isspace():
+            in_packages = stripped.startswith("packages:")
+            continue
+        if not in_packages:
+            continue
+        m = _PNPM_PKG_RE.match(line)
+        if m:
+            pkg, ver = m.group(1), m.group(2)
+            key = (pkg, ver)
+            if key not in seen:
+                seen.add(key)
+                rows.append(json.dumps({
+                    "type": "package_lock",
+                    "filename": url,
+                    "sourceEndpoint": url,
+                    "dependency": pkg,
+                    "version": ver,
+                    "versionSource": "manifest",
+                    "confidence": 1.0,
+                    "evidence": ["PNPM_LOCK"],
+                }) + "\n")
+    _write_rows(rows, output_file, file_lock)
+
+
+def extract_dependencies_from_bun_lock(url, output_file, file_lock, timeout=30):
+    """Parse bun.lock (JSONC) packages map."""
+    data = in_memory_fetch(url, timeout=timeout, silent=True)
+    if not data or data.lstrip()[:200].lower().startswith(("<!doctype", "<html")):
+        return
+    # Strip trailing commas for JSONC compatibility
+    cleaned = re.sub(r",(\s*[}\]])", r"\1", data)
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        return
+    pkgs = parsed.get("packages") if isinstance(parsed, dict) else None
+    if not isinstance(pkgs, dict):
+        return
+    seen = set()
+    rows = []
+    for name, entry in pkgs.items():
+        if not isinstance(entry, list) or not entry or not isinstance(entry[0], str):
+            continue
+        ident = entry[0]
+        at = ident.rfind("@")
+        if at > 0:
+            pkg, ver = ident[:at], ident[at + 1:]
+        else:
+            pkg, ver = name, ""
+        key = (pkg, ver)
+        if pkg and key not in seen:
+            seen.add(key)
+            rows.append(json.dumps({
+                "type": "package_lock",
+                "filename": url,
+                "sourceEndpoint": url,
+                "dependency": pkg,
+                "version": ver,
+                "versionSource": "manifest",
+                "confidence": 1.0,
+                "evidence": ["BUN_LOCK"],
+            }) + "\n")
+    _write_rows(rows, output_file, file_lock)
+
+
+def extract_from_npmrc(url, output_file, file_lock, timeout=30):
+    """Extract private scoped registries from exposed .npmrc files."""
+    data = in_memory_fetch(url, timeout=timeout, silent=True)
+    if not data or data.lstrip()[:200].lower().startswith(("<!doctype", "<html")):
+        return
+    rows = []
+    seen = set()
+    for line in data.splitlines():
+        m = _NPMRC_SCOPE_REG_RE.match(line)
+        if not m:
+            continue
+        scope, reg_url = m.group(1).lower(), m.group(2)
+        if "registry.npmjs.org" in reg_url or scope in seen:
+            continue
+        seen.add(scope)
+        rows.append(json.dumps({
+            "type": "package_json",
+            "filename": url,
+            "sourceEndpoint": url,
+            "dependency": f"{scope}/__npmrc_private_scope__",
+            "version": "",
+            "versionSource": "manifest",
+            "confidence": 0.9,
+            "evidence": ["NPMRC", "NON_PUBLIC_REGISTRY"],
+        }) + "\n")
+    _write_rows(rows, output_file, file_lock)
+
+
+def extract_from_asset_manifest(url, dynamic_tasks_queue, timeout=30):
+    """Queue JS bundles and source maps listed in Webpack/CRA asset-manifest.json."""
+    if dynamic_tasks_queue is None:
+        return
+    from urllib.parse import urljoin
+    data = in_memory_fetch(url, timeout=timeout, silent=True, as_json=True)
+    if not isinstance(data, dict):
+        return
+    candidates = []
+    files_map = data.get("files") if isinstance(data.get("files"), dict) else data
+    for val in files_map.values():
+        if isinstance(val, str):
+            candidates.append(val)
+    for ep in data.get("entrypoints") or []:
+        if isinstance(ep, str):
+            candidates.append(ep)
+    for item in candidates:
+        full = urljoin(url, item)
+        if re.search(r"\.(?:js|mjs|cjs)\.map(?:$|\?)", full, re.IGNORECASE):
+            dynamic_tasks_queue.put({"url": full, "cat": "map", "speculative": False})
+        elif re.search(r"\.(?:js|mjs|cjs)(?:$|\?)", full, re.IGNORECASE):
+            dynamic_tasks_queue.put({"url": full, "cat": "js", "speculative": False})

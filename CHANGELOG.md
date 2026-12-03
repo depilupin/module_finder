@@ -3,6 +3,69 @@
 All notable changes to Module Finder are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [3.1.0] — 2026-11-21 — Maximum-Speed Pipeline, Deadlock Hardening, Coverage Reliability & Web Interface
+
+### Added
+- **Local Web Interface (`web_interface/`):** Zero-dependency Python HTTP proxy server (`server.py`) with a `/` tools hub (extensible for future tools) and `/modulefinder` dashboard supporting batch scan submission, live status polling, 64 KB chunked JSONL result viewing/downloading, and scan deletion (auto-loads `tools/module_finder/.env`).
+- **Optional Fast Runtime Extras (`utils/fast_io.py`, `Dockerfile`, `pyproject.toml`):** Added `httpx[http2]`, `orjson`, `brotli`, and optional Rust `oxc-parser` (with transparent stdlib/Meriyah fallbacks) plus Linux `/dev/shm` tmpfs temp-file allocation (`fast_mkstemp`, requires ≥128 MiB free headroom).
+- **Background Vulnerability Feed Pre-Warmer (`src/backend/api/runtime.py`):** `Supervisor` pre-warms `vuln_feeds.db` (CISA KEV, Exploit-DB, Wordfence) asynchronously on API startup and refreshes every 23h (disable with `MODULE_FINDER_PREWARM_FEEDS=false`).
+- **Two-Stage Phase 1 Probing & Zero-Host Rescue (`src/backend/services/recon/enumeration.py`):** Probes standard web ports (`https:443,http:80`) cleanly first so TLS sites are never starved by firewalled dev ports, probes extra dev/staging ports separately with `-fc 400`, always seeds the apex domain, and automatically runs a high-timeout rescue pass (`-timeout 12 -retries 2`) + Python OpenSSL fallback if fast passes return 0 live hosts.
+
+### Performance (Zero Coverage Loss)
+- **HTTP/2 & `asyncio` Concurrency:** Multiplexed HTTP/2 target downloads via `httpx.Client(http2=True)` (with automatic HTTP/1.1 fallback) and `asyncio` + `httpx.AsyncClient(http2=True)` Phase 5 registry lookups (`_run_async_lookups`).
+- **Phase Overlap:** Launches `gau` at `t=0` alongside Phase 1 `subfinder`/`httpx`, and runs Phase 3 root-file probing concurrently with Phase 2 `katana` crawling.
+- **Zero-Thread POSIX `IPCPool`:** Replaced per-file reader threads in `src/backend/core/ipc_pool.py` with binary pipes + `select.select()` / `os.read(65536)`.
+- **Faster AST Parsing & Caching:** Optional Rust `oxc-parser` (with AST shape guard), `parseScript`-first on non-ESM bundles, Meriyah `onComment` single-pass comment collection, leaf-node AST walk skip, `.js` `blake2b` content-hash AST cache (re-emitting relative `.map`/chunk probes on mirrors), per-host inline `<script>` hash cache, and C-backed Python stdlib `ast.parse()` fast path (with 2 MiB `libcst` fallback).
+- **Batching & I/O:** Chunked SQL `IN` `RegistryCache.bulk_get()`, 1,000-query OSV batching + persistent `osv_detail` cache, single-pass Phase 5 metadata + OSV/WP tuple collection, concurrent OSV+Wordfence and KEV+Exploit-DB+EPSS (with per-feed download locks), 300s single-flight DNS cache + parallel `prewarm_dns()`, `orjson` serialization, and 64 KB buffered I/O in `FailureTracker`, `reporter`, and recon outputs.
+
+### Fixed — Indefinite Blocks, Deadlocks & Coverage Regressions
+- **Deadlock & Hang Prevention (12 fixes):**
+  - `IPCPool.acquire()` now wakes blocked waiters immediately via `None` sentinels when all daemons die or on `shutdown()` (eliminating 900s stalls).
+  - Bounded `net_guard.wait_for_connection()` (`MODULE_FINDER_OFFLINE_WAIT_SECONDS`, default `120s`).
+  - Added hard wall-clock download deadlines (`ResponseTimedOut`) across `fetcher.py`, `enumeration.py` `_fetch_text()`, `checker.py` `_fetch_prefix()`, and Exploit-DB CSV streaming (`120s`) to defeat Slowloris/tarpit servers.
+  - Added `asyncio.wait_for()` per-request & overall ceilings in Phase 5 async lookups, `TokenBucket` zero-rate guard, and `target_guard.resolve_all()` `finally:` cleanup for single-flight waiters.
+  - Replaced blocking `ThreadPoolExecutor` context-manager waits with bounded waits + `shutdown(wait=False, cancel_futures=True)` across `target_guard`, `enumeration`, `checker`, `orchestrator`, and `registry_resolver`, plus execution-time-based Phase 4 task reaping (`max_task_seconds=300`).
+  - Capped silent recon/crawl heartbeat extensions (`MODULE_FINDER_SILENT_RECON_MAX_MINUTES=60`) so genuinely deadlocked phases are still caught by the stall watchdog; added `catch (Throwable)` in `Daemon.java`; bounded `gau` & parallel Phase 3 joins with `stop_event`.
+- **Coverage & Reliability Fixes (14 fixes):**
+  - Fixed `httpx-toolkit` port-443 drops and `http://...:8443` `400 Bad Request` noise via two-stage explicit-scheme probing (`https:443,http:80` then `https:8443,http:8080,...` with `-fc 400`), relaxed defaults (`httpx`: `-t 50 -timeout 8 -retries 1`; `katana`: `-timeout 10 -retry 1`; `gau`: `--timeout 45 --retries 2`; `checker`: `-retries 1`, `timeout=6`), and realistic Chrome `User-Agent`/`Accept`/`Accept-Language` defaults across all recon tools and Python fetchers.
+  - Fixed `target_guard.resolve_all()` negative-caching transient `socket.EAI_AGAIN` resolver timeouts for 30s (now retries once after `0.25s` and never poisons the negative cache).
+  - Fixed `route_template_key()` collapsing distinct static top-level routes (`/admin`, `/checkout`, etc.) — now only collapses URLs with dynamic segments (`{int}`, `{hex}`, long/multi-word `{slug}`); added mid-path `%5C`/`\` (`main%5C.js`) and `/cdn-cgi/challenge-platform/` filtering to `sanitize_discovered_url()`.
+  - Changed `_NON_SOURCE_SEGMENTS` (`/blog/`, `/docs/`, etc.) from unconditional drop to capped per-host sampling (`max_src_per_editorial_section=3`) so embedded WordPress/Docusaurus apps are captured.
+  - Removed `application/octet-stream` from `fetcher._BINARY_MIME_PREFIXES` (was dropping S3/CDN `.js`/source files), added HTTP/2 → HTTP/1.1 fallback + 1 bounded retry on `429`/`502`/`503`/`504`, unclamped `network_timeout`, and expanded `.js.map` MIME allowlist (`binary/octet-stream`, `text/json`, `application/sourcemap`).
+  - Added SSRF-validated redirect following to `checker._fetch_prefix()`, OSV batch retries + 200-item sub-batch splitting, `Retry-After` + HTTP/1.1 transport fallback in `_run_async_lookups()`, per-feed locks in `vuln_enrichment.py` (fixing serialized downloads), and fixed a `NameError` (`buf`) in `ipc_pool.py`'s non-POSIX branch.
+
+## [3.0.0] — 2026-11-19 — API-Only, Security Audit, Expanded Coverage & Low-RAM Streaming
+
+### Added
+- **Locked-down API-only HTTP interface (`src/backend/api/app.py`, `runtime.py`)**:
+  - Mandatory `MODULE_FINDER_API_KEY` (`X-API-Key`) and gibberish `MODULE_FINDER_API_PREFIX` (redacted from logs), with OpenAPI/Swagger disabled.
+  - Endpoints: `GET /health`, `POST /<prefix>/batch-request`, `GET /<prefix>/status`, streaming JSONL `GET /<prefix>/batch-get` (`application/x-ndjson`), and `DELETE /<prefix>/delete` (on-demand disk space cleanup).
+- **Rate-limit-friendly vulnerability & exploitability enrichment (`src/backend/core/vuln_enrichment.py`)**:
+  - Disk-indexed SQLite WAL feeds (`vuln_feeds.db`, refreshed once per 24h, streaming CSV for Exploit-DB) for **CISA KEV**, **Exploit-DB**, and **Wordfence Intelligence** (WordPress core/plugin/theme CVEs), plus batched/rate-limited **FIRST.org EPSS** and range-aware OSV correlation.
+  - CVE-aware `riskScore` / `riskTier` elevation in `src/backend/core/risk.py`.
+- **Expanded ecosystem, large-target & WAF-resilient coverage**:
+  - Pure-Python parser (`src/backend/services/ecosystem_parser/service.py`) for **Go** (`go.mod`, `go.sum`), **Rust** (`Cargo.toml`, `Cargo.lock`), **Ruby** (`Gemfile`, `Gemfile.lock`), and **.NET/NuGet** (`*.csproj`, `packages.config`, `packages.lock.json`) with registry checks & OSV support.
+  - Static Next.js (`/_next/static/chunks/*.js`) & Webpack runtime chunk-map discovery (zero headless browser), same-root-domain & static CDN JS following, external `<script src="...">` queuing from HTML pages, JS manifest parsers (`yarn.lock`, `pnpm-lock.yaml`, `bun.lock`, `.npmrc`, `asset-manifest.json`), and passive HTML WordPress plugin/theme extraction.
+  - Non-standard HTTP port probing (`80,443,8080,8443,8000,3000,8888,9000`, keyed by `host:port` so non-standard ports are preserved), `SUBFINDER_PROVIDER_CONFIG` support, parallel `katana -fs rdn` + `gau --subs --fp` historical URL discovery, ticket-slot per-host rate limiting (`MODULE_FINDER_HOST_RPS=20.0`) with adaptive `429` + `Retry-After` cooldowns, 6-browser User-Agent rotation, per-scan custom HTTP `headers`, wildcard `exclude_hosts`, and SSRF-guarded webhooks.
+- **Deployment stack (`docker-compose.yml`, `Caddyfile`, `.env.example`, `Dockerfile`, `.dockerignore`)**:
+  - Single non-root Docker image (`tini -s`, pinned `gau`, `PORT` support) for both **VPS (Docker Compose + Caddy + Dozzle)** and **Render**.
+
+### Changed & Optimized
+- **High-throughput speed audit optimizations (0% coverage loss)**:
+  - **URL sanitization (`sanitize_discovered_url`)**: Cleans trailing escaped backslashes (`%5C` / `\`) and quotes leaked by JS/JSON extractors before static-asset filtering and classification.
+  - **Two-tier crawl-scope enforcement (`is_in_crawl_scope`)**: Restricts HTML page crawling (`src`) to target root domain(s) and discovered live hosts (eliminating third-party HTML crawls on YouTube, Wikipedia, etc.) while still allowing external `<script src>` JS bundles and `.js.map` files.
+  - **Content-hashed chunk & parametric route deduplication**: Deduplicates identical localized Next.js/Webpack chunks (`content_hashed_chunk_key`), bounds repetitive parametric HTML route siblings (`route_template_key`), and deduplicates identical inline `<script>` AST blocks via `blake2b` hashing.
+  - **3-tier priority task queue & deferred speculative `.map` probes**: Prioritizes manifests/lockfiles (`Tier 0`) → JS bundles/explicit maps (`Tier 1`) → HTML `src` pages (`Tier 2`), and defers speculative `.js.map` guesses so they never starve real manifests or JS files.
+  - **Parallel SPA catch-all probing & ticket-slot rate limiter**: Flattened `_probe_catchall_hosts()` to probe all `(origin, path)` pairs concurrently with fast no-retry timeouts, replaced the thundering-herd `while True` spin loop in `_HostRateLimiter.acquire()` with atomic ticket-slot reservation, raised `DiskSet` in-memory hot set to `65,536` entries (`~2 MB`), and moved progress SQLite/Postgres writes outside `_ProgressTracker.lock`.
+- **Streaming JSONL-only output**: Removed full-JSON report building (`scan_result.json`, `findings_index.json`, `private.json`, `public_packages.json`), duplicate SQL `findings` ingestion, and `events.jsonl` writes; finalized `scan_result.jsonl` and `private.jsonl` in a single streaming pass ($O(1)$ RAM).
+- **Zero-base64 temp-file IPC & low-RAM optimizations**: Added `fetch_to_temp_file()` + `EXECUTE_FILE` temp-file IPC across Node/PHP/Java daemons, `--max-old-space-size=256` on Node (`loc: false` in Meriyah), `-Xmx192m` on JVM, `memory_limit=192M` on PHP, fast `JSONDecoder.raw_decode` `.js.map` `"sources"` extraction, 60s DNS cache in `target_guard`, lazy parser pool initialization, in-process Python AST (`libcst`), HTML `Content-Type` pre-body filtering, split connect/read timeouts, parallel Phase 1 host discovery (with linear-time precompiled regexes) & Phase 5 OSV detail lookups, batched SQLite cache commits, `DiskSet` URL deduplication, streaming `FailureTracker`, and 2-pass streaming Phase 5 enrichment.
+
+### Fixed
+- **Security & reliability audit fixes**: Enforced `MAX_RESPONSE_BYTES` via streaming downloads, blocked `100.64.0.0/10` (Alibaba IMDS) and `::ffff:` mapped IPs, guarded `subfinder` output before `httpx-toolkit`, eliminated cross-scan `NOT_FOUND_WEAK_EVIDENCE` cache poisoning, split WordPress plugin/theme registry cache namespaces, sanitized `IPCPool` headers & bounded stdin writes, fixed cancellation/PID-reuse races, verified `javaparser` JAR SHA-1, and kept Phase 3 running when Katana returns 0 paths.
+
+### Removed
+- Removed interactive CLI (`src/frontend/`, `main.py`, `utils/logo.py`, `rich`), local-file-read code in `utils/fetcher.py`, dead `discovery_queue.py`, and committed `composer.phar` / `composer-setup.php`.
+
 ## [Unreleased] — 2026-11-13 — Dockerization & CI/CD deployment
 
 ### Added

@@ -34,6 +34,15 @@ _RUNTIME_ONLY_NAMES = {'python', 'pip', 'setuptools', 'wheel'}
 _DIST_NAME_RE = re.compile(r'[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?')
 
 _INDEX_OPTION_RE = re.compile(r'^(?:--extra-index-url|--index-url|-i)(?:\s+|=)(\S+)', re.IGNORECASE)
+_INLINE_COMMENT_RE = re.compile(r'\s+#')
+_DIRECT_REF_PREFIX_RE = re.compile(r'^(?:git\+|hg\+|svn\+|bzr\+|https?://|file:|\.{0,2}/)')
+_DIRECT_REF_AT_RE = re.compile(r'\s@\s|^[A-Za-z0-9._-]+(?:\[[^\]]*\])?\s*@')
+_REQ_SPLIT_RE = re.compile(r'^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\s*\[[^\]]*\])?\s*(.*)$')
+_TRAILING_OPT_RE = re.compile(r'\s+--')
+_VERSION_SPEC_RE = re.compile(r'^(===|==|>=|<=|~=|!=|<|>|=)\s*([^\s;]+)')
+_ALPHA_START_RE = re.compile(r'^[A-Za-z]')
+_NORM_KEY_RE = re.compile(r'[-_.]+')
+_HTML_TAG_RE = re.compile(r'<(?:!doctype|html|head|body|script|link|div|meta|title|p|span)\b')
 
 
 def _package_name_and_version(raw_requirement: str):
@@ -50,7 +59,7 @@ def _package_name_and_version(raw_requirement: str):
         return None
 
     # Remove inline comments ("requests==2.0 # comment")
-    text = re.split(r'\s+#', text, maxsplit=1)[0].strip()
+    text = _INLINE_COMMENT_RE.split(text, maxsplit=1)[0].strip()
     if not text:
         return None
 
@@ -69,8 +78,7 @@ def _package_name_and_version(raw_requirement: str):
         return None
 
     # Direct references ("pkg @ https://...", git+..., local paths) bypass the index
-    if re.match(r'^(?:git\+|hg\+|svn\+|bzr\+|https?://|file:|\.{0,2}/)', text) or re.search(r'\s@\s', text) \
-            or re.match(r'^[A-Za-z0-9._-]+(?:\[[^\]]*\])?\s*@', text):
+    if _DIRECT_REF_PREFIX_RE.match(text) or _DIRECT_REF_AT_RE.search(text):
         return None
 
     # Remove environment markers, which are not relevant to package identity.
@@ -78,7 +86,7 @@ def _package_name_and_version(raw_requirement: str):
     if not text or text.startswith('{'):
         return None
 
-    match = re.match(r'^([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\s*\[[^\]]*\])?\s*(.*)$', text)
+    match = _REQ_SPLIT_RE.match(text)
     if not match:
         return None
 
@@ -92,13 +100,13 @@ def _package_name_and_version(raw_requirement: str):
     version = ''
     if suffix:
         # Drop trailing pip per-requirement options such as --hash=...
-        suffix = re.split(r'\s+--', suffix, maxsplit=1)[0].strip()
-        version_match = re.match(r'^(===|==|>=|<=|~=|!=|<|>|=)\s*([^\s;]+)', suffix)
+        suffix = _TRAILING_OPT_RE.split(suffix, maxsplit=1)[0].strip()
+        version_match = _VERSION_SPEC_RE.match(suffix)
         if version_match:
             version = version_match.group(0).strip()
             if '"' in version or "'" in version:
                 return None  # attribute-like junk such as key="value"
-        elif suffix and not re.match(r'^[A-Za-z]', suffix):
+        elif suffix and not _ALPHA_START_RE.match(suffix):
             version = suffix
         else:
             # Trailing words that are not a version spec mean this is not a requirement line
@@ -121,7 +129,7 @@ def _record(url, pkg, version, evidence):
 def _append_dependency_record(buffer, seen, url, pkg, version, evidence):
     if not pkg or pkg.lower() in DISALLOWED_PYTHON_PKG_NAMES or pkg.lower() in _RUNTIME_ONLY_NAMES:
         return
-    key = re.sub(r'[-_.]+', '-', pkg).lower()
+    key = _NORM_KEY_RE.sub('-', pkg).lower()
     if key in seen:
         return
     seen.add(key)
@@ -135,7 +143,7 @@ def is_html_or_xml(content: str) -> bool:
     if stripped.startswith("<!DOCTYPE") or stripped.startswith("<html") or stripped.startswith("<?xml"):
         return True
     sample = stripped[:1000].lower()
-    return bool(re.search(r'<(?:!doctype|html|head|body|script|link|div|meta|title|p|span)\b', sample))
+    return bool(_HTML_TAG_RE.search(sample))
 
 
 def _is_index_source(spec):
@@ -162,11 +170,10 @@ class PythonParserService(BaseService):
     def initialize(self, config: dict):
         self.config = config
         extractor = config.get("extractor", {})
-        pool_size = extractor.get("python_pool_size", 5)
         self.ast_timeout = extractor.get("ast_timeout", 30)
         self.network_timeout = extractor.get("network_timeout", 30)
-        daemon_script = os.path.join(os.path.dirname(__file__), "daemon.py")
-        self.pool = IPCPool([sys.executable, daemon_script], cwd=os.path.dirname(daemon_script), pool_size=pool_size)
+        # Python AST parsing runs directly in-process via libcst (no child daemons).
+        self.pool = None
 
     def execute(self, payload: dict) -> dict:
         url = payload.get("url")
@@ -213,10 +220,24 @@ class PythonParserService(BaseService):
         data = self._fetch(url)
         if not data or is_html_or_xml(data):
             return
-        b64 = base64.b64encode(data.encode('utf-8', errors='replace')).decode('ascii')
-        lines = self.pool.request(url, b64, timeout=self.ast_timeout, chunk_size=1024 * 1024,
-                                  line_filter=lambda ln: ln.startswith("{"))
-        self._write([ln + "\n" for ln in lines], result_file, file_lock)
+        from src.backend.services.python_parser.daemon import extract_python_dependencies
+        try:
+            deps = extract_python_dependencies(data)
+        except Exception as e:
+            log.debug(f"Python AST parse failed for {url}: {e}")
+            return
+        buffer = [
+            json.dumps({
+                "type": "python_package",
+                "filename": url,
+                "sourceEndpoint": url,
+                "dependency": dep,
+                "version": "",
+                "evidence": ["IMPORT"],
+            }) + "\n"
+            for dep in deps
+        ]
+        self._write(buffer, result_file, file_lock)
 
     def _parse_requirements(self, url, result_file, file_lock):
         data = self._fetch(url)
@@ -469,7 +490,7 @@ class PythonParserService(BaseService):
         self._write(buffer, result_file, file_lock)
 
     def cleanup(self):
-        if hasattr(self, 'pool'):
+        if getattr(self, 'pool', None) is not None:
             self.pool.shutdown()
 
 ServiceRegistry.register("python_parser", PythonParserService)

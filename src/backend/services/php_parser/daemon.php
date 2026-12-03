@@ -78,7 +78,31 @@ while (($line = fgets(STDIN)) !== false) {
     if ($line === "") continue;
 
     try {
-        if (strpos($line, "CHUNK|") === 0) {
+        if (strpos($line, "EXECUTE_FILE|") === 0) {
+            $rest = substr($line, strlen("EXECUTE_FILE|"));
+            $lastPipe = strrpos($rest, "|");
+            $url = $lastPipe !== false ? substr($rest, 0, $lastPipe) : "unknown";
+            $filePath = $lastPipe !== false ? substr($rest, $lastPipe + 1) : "";
+            $sourceCode = ($filePath !== "" && is_file($filePath)) ? file_get_contents($filePath) : "";
+            if ($sourceCode !== false && $sourceCode !== "") {
+                try {
+                    $stmts = $parser->parse($sourceCode);
+                    if ($stmts !== null) {
+                        $traverser = new NodeTraverser();
+                        $visitor = new DependencyVisitor($url !== "" ? $url : "unknown");
+                        $traverser->addVisitor($visitor);
+                        $traverser->traverse($stmts);
+                        foreach ($visitor->dependencies as $dep) {
+                            echo json_encode($dep, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    file_put_contents('php://stderr', json_encode(["error" => "Parse Error: " . $e->getMessage()]) . "\n");
+                }
+            }
+            echo "IPC_DONE\n";
+            fflush(STDOUT);
+        } elseif (strpos($line, "CHUNK|") === 0) {
             // The base64 slice follows the last '|' (the URL may contain '|')
             $buffer .= substr($line, strrpos($line, "|") + 1);
         } elseif (strpos($line, "EXECUTE|") === 0) {

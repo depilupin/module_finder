@@ -1,5 +1,8 @@
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.util.Base64;
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
@@ -44,7 +47,37 @@ public class Daemon {
                 line = line.trim();
                 if (line.isEmpty()) continue;
 
-                if (line.startsWith("CHUNK|")) {
+                if (line.startsWith("EXECUTE_FILE|")) {
+                    String rest = line.substring("EXECUTE_FILE|".length());
+                    int lastPipe = rest.lastIndexOf('|');
+                    String url = lastPipe >= 0 ? rest.substring(0, lastPipe) : "unknown";
+                    String filePath = lastPipe >= 0 ? rest.substring(lastPipe + 1) : "";
+                    if (url.isEmpty()) url = "unknown";
+                    try {
+                        String sourceCode = Files.readString(Paths.get(filePath), StandardCharsets.UTF_8);
+                        CompilationUnit cu = StaticJavaParser.parse(sourceCode);
+                        String ownRoot = cu.getPackageDeclaration()
+                            .map(p -> {
+                                String[] seg = p.getNameAsString().split("\\.");
+                                return seg.length >= 2 ? seg[0] + "." + seg[1] + "." : null;
+                            })
+                            .orElse(null);
+                        for (ImportDeclaration id : cu.findAll(ImportDeclaration.class)) {
+                            String dep = id.getNameAsString();
+                            if (ownRoot != null && (dep + ".").startsWith(ownRoot)) continue;
+                            System.out.println(
+                                "{\"type\":\"java_package\",\"filename\":\"" + escapeJson(url) +
+                                "\",\"sourceEndpoint\":\"" + escapeJson(url) +
+                                "\",\"dependency\":\"" + escapeJson(dep) +
+                                "\",\"version\":\"\",\"evidence\":[\"JAVA_IMPORT\"]}"
+                            );
+                        }
+                    } catch (Throwable e) {
+                        System.err.println("{\"error\": \"" + escapeJson(e.getMessage()) + "\"}");
+                    }
+                    System.out.println("IPC_DONE");
+                    System.out.flush();
+                } else if (line.startsWith("CHUNK|")) {
                     // The base64 slice follows the last '|' (the URL may contain '|')
                     buffer.append(line.substring(line.lastIndexOf('|') + 1));
                 } else if (line.startsWith("EXECUTE|")) {
@@ -76,11 +109,14 @@ public class Daemon {
                                 "\",\"version\":\"\",\"evidence\":[\"JAVA_IMPORT\"]}"
                             );
                         }
-                    } catch (Exception e) {
+                    } catch (Throwable e) {
                         System.err.println("{\"error\": \"" + escapeJson(e.getMessage()) + "\"}");
                     }
 
                     buffer.setLength(0); // Clear buffer
+                    System.out.println("IPC_DONE");
+                    System.out.flush();
+                } else {
                     System.out.println("IPC_DONE");
                     System.out.flush();
                 }

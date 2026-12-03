@@ -17,6 +17,7 @@ import os
 import sqlite3
 import threading
 import time
+from utils.fast_io import json_dumps, json_loads
 from utils.logger import get_logger
 
 log = get_logger()
@@ -71,9 +72,41 @@ class RegistryCache:
                 self._conn.commit()
                 return None
             try:
-                return json.loads(value_json)
+                return json_loads(value_json)
             except ValueError:
                 return None
+
+    def bulk_get(self, pairs: list[tuple[str, str]]) -> dict[str, object]:
+        """Batch-fetch cached values for `[(registry, name), ...]` in chunked SQL IN queries.
+        Returns a mapping of `"registry:name" -> decoded_value` for non-expired hits."""
+        if not pairs:
+            return {}
+        keys = list(dict.fromkeys(f"{r}:{n}" for r, n in pairs))
+        now = time.time()
+        out: dict[str, object] = {}
+        expired: list[str] = []
+        with self._lock:
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                placeholders = ",".join("?" * len(chunk))
+                rows = self._conn.execute(
+                    f"SELECT key, value, ts FROM cache WHERE key IN ({placeholders})", chunk
+                ).fetchall()
+                for k, val_json, ts in rows:
+                    if now - ts > self._ttl:
+                        expired.append(k)
+                        continue
+                    try:
+                        out[k] = json_loads(val_json)
+                    except ValueError:
+                        pass
+            if expired:
+                for i in range(0, len(expired), 500):
+                    chunk = expired[i:i + 500]
+                    placeholders = ",".join("?" * len(chunk))
+                    self._conn.execute(f"DELETE FROM cache WHERE key IN ({placeholders})", chunk)
+                self._conn.commit()
+        return out
 
     def set(self, registry: str, name: str, value) -> None:
         """Store a result, committed immediately (SQLite handles its own durability;
@@ -83,7 +116,7 @@ class RegistryCache:
             self._conn.execute(
                 "INSERT INTO cache (key, value, ts) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value, ts = excluded.ts",
-                (key, json.dumps(value), int(time.time())),
+                (key, json_dumps(value), int(time.time())),
             )
             self._conn.commit()
 
@@ -92,7 +125,7 @@ class RegistryCache:
         if not results:
             return
         now = int(time.time())
-        rows = [(f"{registry}:{name}", json.dumps(value), now) for registry, name, value in results]
+        rows = [(f"{registry}:{name}", json_dumps(value), now) for registry, name, value in results]
         with self._lock:
             self._conn.executemany(
                 "INSERT INTO cache (key, value, ts) VALUES (?, ?, ?) "

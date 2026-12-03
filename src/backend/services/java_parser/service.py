@@ -1,18 +1,22 @@
 import os
+import hashlib
 import json
 import re
 import base64
 import subprocess
+import tempfile
 import urllib.request
 import xml.etree.ElementTree as ET
 from src.backend.services.base import BaseService
 from src.backend.core.registry import ServiceRegistry
 from src.backend.core.ipc_pool import IPCPool
-from utils.fetcher import in_memory_fetch
+from utils.fetcher import in_memory_fetch, fetch_to_temp_file
 from utils.patterns import url_basename
 from utils.logger import get_logger
 
 log = get_logger()
+
+_JAVAPARSER_SHA1 = "bb8741a88669c9748552ef4a7d51bcc0301b5546"
 
 class JavaParserService(BaseService):
     def initialize(self, config: dict):
@@ -40,12 +44,31 @@ class JavaParserService(BaseService):
         
         if not os.path.exists(jar_path):
             log.info("Downloading javaparser-core...")
+            tmp_jar = None
             try:
-                urllib.request.urlretrieve(jar_url, jar_path)
+                with tempfile.NamedTemporaryFile(dir=libs_dir, prefix=".javaparser-", suffix=".tmp", delete=False) as tf:
+                    tmp_jar = tf.name
+                urllib.request.urlretrieve(jar_url, tmp_jar)
+                sha1 = hashlib.sha1()
+                with open(tmp_jar, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        sha1.update(chunk)
+                if sha1.hexdigest() != _JAVAPARSER_SHA1:
+                    raise ValueError(
+                        f"javaparser-core SHA-1 mismatch: got {sha1.hexdigest()}, expected {_JAVAPARSER_SHA1}"
+                    )
+                os.replace(tmp_jar, jar_path)
+                tmp_jar = None
             except Exception as e:
-                log.error(f"Failed to download javaparser: {e}")
+                log.error(f"Failed to download/verify javaparser: {e}")
                 self.pool = None
                 return
+            finally:
+                if tmp_jar and os.path.exists(tmp_jar):
+                    try:
+                        os.unlink(tmp_jar)
+                    except OSError:
+                        pass
 
         daemon_src = os.path.join(dir_path, "Daemon.java")
         daemon_class = os.path.join(dir_path, "Daemon.class")
@@ -65,7 +88,8 @@ class JavaParserService(BaseService):
                 return
 
         cp = os.pathsep.join([".", os.path.join("libs", "*")])
-        self.pool = IPCPool(["java", "-cp", cp, "Daemon"], cwd=dir_path, pool_size=pool_size)
+        # Cap JVM heap to 192 MB so Java daemons don't hoard 25% of host RAM.
+        self.pool = IPCPool(["java", "-Xmx192m", "-cp", cp, "Daemon"], cwd=dir_path, pool_size=pool_size)
 
     def execute(self, payload: dict) -> dict:
         url = payload.get("url")
@@ -98,14 +122,26 @@ class JavaParserService(BaseService):
                 f.writelines(buffer)
 
     def _parse_java_ast(self, url, result_file, file_lock):
-        if not self.pool: return
-        data = in_memory_fetch(url, as_json=False, silent=True, timeout=self.network_timeout)
-        if not data or not re.search(r'\b(?:import|package|class|interface|enum|record)\b', data[:20000]):
+        if not self.pool:
+            raise RuntimeError("Java AST parser daemon is unavailable")
+        tmp_path = fetch_to_temp_file(url, timeout=self.network_timeout, silent=True, suffix=".java")
+        if not tmp_path:
             return
-        b64 = base64.b64encode(data.encode('utf-8', errors='replace')).decode('ascii')
-        lines = self.pool.request(url, b64, timeout=self.ast_timeout, chunk_size=1024 * 1024,
-                                  line_filter=lambda ln: ln.startswith("{"))
-        self._write([ln + "\n" for ln in lines], result_file, file_lock)
+        try:
+            with open(tmp_path, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read(20000)
+            if not re.search(r'\b(?:import|package|class|interface|enum|record)\b', head):
+                return
+            lines = self.pool.request_file(
+                url, tmp_path, timeout=self.ast_timeout,
+                line_filter=lambda ln: ln.startswith("{"),
+            )
+            self._write([ln + "\n" for ln in lines], result_file, file_lock)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def _parse_pom_xml(self, url, result_file, file_lock):
         data = in_memory_fetch(url, as_json=False, silent=True, timeout=self.network_timeout)

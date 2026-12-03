@@ -3,7 +3,8 @@ import json
 import os
 import urllib3
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+if os.environ.get("MODULE_FINDER_TLS_VERIFY", "true").strip().lower() in {"0", "false", "no", "off", "disable", "disabled"}:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _DEFAULT_CONFIG = {
     "subfinder": {"threads": 10, "max_time_minutes": 60},
@@ -11,7 +12,7 @@ _DEFAULT_CONFIG = {
     "katana": {"concurrency": 5, "parallelism": 3, "depth": 3, "crawl_duration": "6h"},
     "checker": {"threads": 30, "timeout": 10},
     "extractor": {"max_workers": 25, "node_pool_size": 6, "python_pool_size": 3, "php_pool_size": 2, "java_pool_size": 2, "network_timeout": 30},
-    "limits": {"max_hosts": 2000, "max_files": 100000},
+    "limits": {"max_hosts": None, "max_files": None},
 }
 
 # Per-request "profile" field overrides, applied on top of config.json by apply_profile().

@@ -1,0 +1,32 @@
+# Caddy reverse proxy for Module Finder (automatic HTTPS via Let's Encrypt).
+# Set API_DOMAIN in .env (e.g. scanner.example.com, or ":80" for local HTTP testing).
+
+{$API_DOMAIN::80} {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    reverse_proxy module-finder:8001 {
+        # Flush SSE / streaming responses immediately
+        flush_interval -1
+    }
+}
+
+# Optional: expose Dozzle logs over HTTPS with Basic Auth.
+# Generate a bcrypt hash with:
+#   docker run --rm caddy:2.9-alpine caddy hash-password --plaintext 'your-strong-password'
+# Then set DOZZLE_DOMAIN, DOZZLE_USER, and DOZZLE_PASS_HASH in .env and uncomment below.
+#
+# {$DOZZLE_DOMAIN} {
+#     basic_auth {
+#         {$DOZZLE_USER} {$DOZZLE_PASS_HASH}
+#     }
+#     reverse_proxy dozzle:8080 {
+#         flush_interval -1
+#     }
+# }

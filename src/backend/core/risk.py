@@ -74,6 +74,57 @@ def risk_tier(score):
     return "LOW"
 
 
+def vuln_risk_score(vulnerabilities) -> tuple[int, str | None]:
+    """Compute a minimum risk score and reason from correlated vulnerabilities.
+
+    Returns (score, reason) where score is 0 if there are no vulnerabilities.
+    """
+    if not vulnerabilities:
+        return 0, None
+    best_score = 0
+    best_reason = None
+    for v in vulnerabilities:
+        if not isinstance(v, dict):
+            continue
+        vid = v.get("id") or "CVE"
+        if v.get("cisaKev"):
+            if 95 > best_score:
+                best_score = 95
+                best_reason = f"known actively exploited vulnerability (CISA KEV: {vid})"
+            continue
+        if v.get("exploitDbIds"):
+            if 90 > best_score:
+                best_score = 90
+                best_reason = f"public exploit available on Exploit-DB ({vid})"
+            continue
+        sev = str(v.get("severity") or "").upper()
+        score = 25
+        if sev == "CRITICAL":
+            score = 85
+        elif sev == "HIGH":
+            score = 75
+        elif sev in ("MODERATE", "MEDIUM"):
+            score = 45
+        elif sev == "LOW":
+            score = 25
+        else:
+            # Handle numeric CVSS scores if present
+            try:
+                cvss = float(sev)
+                if cvss >= 9.0:
+                    score = 85
+                elif cvss >= 7.0:
+                    score = 75
+                elif cvss >= 4.0:
+                    score = 45
+            except ValueError:
+                pass
+        if score > best_score:
+            best_score = score
+            best_reason = f"known vulnerability {vid} ({sev or 'UNKNOWN'})"
+    return best_score, best_reason
+
+
 def tier_bucket(entry):
     """Map an entry to one of the five summary.by_tier buckets.
 
@@ -83,7 +134,8 @@ def tier_bucket(entry):
     still deserve a human glance even though they score low.
     """
     classification = (entry.get("classification") or entry.get("confusionRisk") or "").upper()
-    if classification in (PUBLIC, "KNOWN_PUBLIC", STDLIB_OR_LOCAL):
+    vulns = entry.get("vulnerabilities") or []
+    if classification in (PUBLIC, "KNOWN_PUBLIC", STDLIB_OR_LOCAL) and not vulns:
         return "info"
     tier = entry.get("riskTier") or risk_tier(entry.get("riskScore"))
     return tier.lower()

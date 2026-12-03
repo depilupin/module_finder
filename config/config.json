@@ -3,50 +3,59 @@
   "subfinder": {
     "_comment": "Phase 1: Subdomain enumeration settings.",
     "threads": 10,
-    "_max_time_minutes_info": "Hard cap (subfinder -max-time) so a stuck enumeration can't hold a scan slot forever.",
-    "max_time_minutes": 60
+    "_max_time_minutes_info": "Generous cap for large targets (subfinder -max-time).",
+    "max_time_minutes": 180
   },
   "httpx": {
-    "_comment": "Phase 1: Verifying alive subdomains using httpx-toolkit.",
-    "threads": 30,
-    "_timeout_hours_info": "Wall-clock cap on the subfinder | httpx pipe (httpx has no native overall-duration flag).",
-    "timeout_hours": 2
+    "_comment": "Phase 1: Verifying alive subdomains using httpx-toolkit (probes 443/80 first, then dev/staging ports).",
+    "threads": 50,
+    "timeout": 8,
+    "retries": 1,
+    "ports": "https:443,http:80,https:8443,http:8080,8000,3000,8888,9000",
+    "_timeout_hours_info": "Wall-clock cap on the subfinder | httpx pipe.",
+    "timeout_hours": 6
   },
   "katana": {
     "_comment": "Phase 2: Spidering/Crawling for paths.",
-    "concurrency": 5,
-    "parallelism": 3,
+    "concurrency": 20,
+    "parallelism": 10,
     "depth": 3,
+    "timeout": 10,
+    "retry": 1,
     "_js_crawl_info": "Parse endpoints inside JS files (-jc) so lazily loaded chunks and source maps are discovered.",
     "js_crawl": true,
-    "_crawl_duration_info": "Hard cap (katana -crawl-duration) so a stuck crawl can't hold a scan slot forever.",
-    "crawl_duration": "6h"
+    "_crawl_duration_info": "Generous cap for large targets (katana -crawl-duration).",
+    "crawl_duration": "12h"
+  },
+  "recon": {
+    "use_gau": true,
+    "gau_timeout_minutes": 45
   },
   "checker": {
     "_comment": "Phase 3: Root file discovery (package.json / package-lock.json).",
-    "threads": 30,
-    "timeout": 10,
+    "threads": 80,
+    "timeout": 6,
     "_probe_spa_info": "Detect catch-all (SPA) hosts; their manifest hits are verified against the catch-all body instead of trusted blindly.",
     "probe_spa": true
   },
   "extractor": {
     "_comment": "Phase 4: Parallel AST Parsing and Network Downloading (Tuned for 2 vCPU / 8 GB RAM VPS).",
     "_max_workers_info": "Max concurrent Python network threads downloading files.",
-    "max_workers": 25,
-    "_node_pool_size_info": "Max persistent Node.js IPC daemons (optimal for 2 vCPU).",
-    "node_pool_size": 6,
+    "max_workers": 50,
+    "_node_pool_size_info": "Max persistent Node.js IPC daemons (each capped at 256 MB V8 heap).",
+    "node_pool_size": 4,
     "python_pool_size": 3,
     "php_pool_size": 2,
     "java_pool_size": 2,
     "_network_timeout_info": "Timeout in seconds for all Python network requests.",
-    "network_timeout": 30,
+    "network_timeout": 15,
     "_ast_timeout_info": "Wall-clock seconds for one Python/PHP/Java AST daemon round-trip before the daemon is replaced.",
     "ast_timeout": 30
   },
   "discovery": {
     "_comment": "Related-host discovery from robots.txt, sitemaps and page links (in-scope hosts only).",
     "max_depth": 2,
-    "max_requests": 60
+    "max_requests": 250
   },
   "enrichment": {
     "_comment": "Phase 5: registry verification and OSV correlation.",
@@ -56,9 +65,9 @@
     "deep_search": false
   },
   "limits": {
-    "_comment": "Size caps so one huge target can't grow a scan without bound. Hosts/files above the limit are skipped and the scan is reported as truncated (not failed).",
-    "max_hosts": 2000,
-    "max_files": 100000
+    "_comment": "Optional size caps (null = unlimited for maximum coverage). Set integers to cap huge targets; hosts/files above a set limit are skipped and the scan is reported as truncated.",
+    "max_hosts": null,
+    "max_files": null
   },
   "profiles": {
     "_comment": "Named settings bundles selectable per request via POST /scans {\"profile\": \"...\"}. 'standard' is this file's own values (no overrides); 'lean' trades scan speed for a much smaller per-scan footprint — see INFRA.md.",

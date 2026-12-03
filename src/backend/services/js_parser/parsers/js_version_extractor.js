@@ -141,7 +141,29 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
     ? sourceFilename.split("#")[0]
     : null;
   let baseHost = null;
-  try { baseHost = baseUrl ? new URL(baseUrl).host : null; } catch (_) { baseHost = null; }
+  let baseRootDomain = null;
+  try {
+    baseHost = baseUrl ? new URL(baseUrl).hostname.toLowerCase() : null;
+    if (baseHost) {
+      const parts = baseHost.split(".");
+      baseRootDomain = parts.length >= 2 ? parts.slice(-2).join(".") : baseHost;
+    }
+  } catch (_) {
+    baseHost = null;
+  }
+
+  const ALLOWED_ASSET_CDN_SUFFIXES = [
+    ".cloudfront.net", ".s3.amazonaws.com", ".storage.googleapis.com",
+    ".akamaized.net", ".fastly.net", ".azureedge.net", ".cdn.cloudflare.net",
+  ];
+
+  function isAllowedAssetHost(hostname) {
+    if (!hostname || !baseHost) return false;
+    const h = hostname.toLowerCase();
+    if (h === baseHost) return true;
+    if (baseRootDomain && h.endsWith("." + baseRootDomain)) return true;
+    return ALLOWED_ASSET_CDN_SUFFIXES.some((sfx) => h.endsWith(sfx));
+  }
 
   function record(dep, version, ln, versionSource) {
     const normalizedVersion = version || "";
@@ -155,12 +177,12 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
     });
   }
 
-  /** Same-origin local module: queue the JS file itself for parsing (never a dependency). */
+  /** Same-root-domain or static-CDN module: queue the JS file itself for parsing. */
   function queueLocalModule(spec) {
     if (!baseUrl) return;
     try {
       const resolved = new URL(spec, baseUrl);
-      if (!/^https?:$/.test(resolved.protocol) || resolved.host !== baseHost) return;
+      if (!/^https?:$/.test(resolved.protocol) || !isAllowedAssetHost(resolved.hostname)) return;
       resolved.hash = "";
       if (/\.(?:js|mjs|cjs)$/i.test(resolved.pathname)) {
         jsToExtract.add(resolved.href);
@@ -395,23 +417,39 @@ function extractDependencies(inputAstOrObject, mapsFile, sourceFilename, depType
   }
 
   // Iterative pre-order walk: deeply nested minified bundles would overflow the
-  // call stack with recursion.
-  const SKIP_KEYS = new Set(["type", "loc", "range", "start", "end", "raw"]);
+  // call stack with recursion. Skip child-key iteration on leaf AST node types
+  // (~65% of nodes in minified bundles) and avoid allocating Object.keys() arrays.
+  const LEAF_TYPES = new Set([
+    "Identifier", "Literal", "NumericLiteral", "StringLiteral", "BooleanLiteral",
+    "NullLiteral", "RegExpLiteral", "BigIntLiteral", "ThisExpression", "Super",
+    "EmptyStatement", "DebuggerStatement", "BreakStatement", "ContinueStatement",
+    "TemplateElement", "PrivateIdentifier", "MetaProperty", "JSXText", "JSXIdentifier",
+  ]);
+  const SKIP_KEYS = new Set(["type", "loc", "range", "start", "end", "raw", "span"]);
   const stack = [ast];
   while (stack.length) {
     const node = stack.pop();
     if (!node || typeof node !== "object") continue;
     if (Array.isArray(node)) {
-      for (let i = node.length - 1; i >= 0; i--) stack.push(node[i]);
+      for (let i = node.length - 1; i >= 0; i--) {
+        const el = node[i];
+        if (el && typeof el === "object") stack.push(el);
+      }
       continue;
     }
-    if (typeof node.type === "string") visit(node);
-    const keys = Object.keys(node);
-    for (let i = keys.length - 1; i >= 0; i--) {
-      const k = keys[i];
+    const nt = node.type;
+    if (typeof nt === "string") {
+      visit(node);
+      if (LEAF_TYPES.has(nt)) continue;
+    }
+    const children = [];
+    for (const k in node) {
       if (SKIP_KEYS.has(k)) continue;
       const child = node[k];
-      if (child && typeof child === "object") stack.push(child);
+      if (child && typeof child === "object") children.push(child);
+    }
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push(children[i]);
     }
   }
 

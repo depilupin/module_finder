@@ -123,12 +123,19 @@ class _NetGuard:
             self._thread.join(timeout=POLL_INTERVAL + 1)
             self._thread = None
 
-    def wait_for_connection(self):
+    def wait_for_connection(self, timeout: float | None = None):
         """
-        Block the calling thread until internet connectivity is available.
+        Block the calling thread until internet connectivity is available (bounded
+        by *timeout* / `MODULE_FINDER_OFFLINE_WAIT_SECONDS`, default 120s, so a
+        firewalled probe host can never deadlock workers indefinitely).
         Returns immediately if already online. No-op if NetGuard was never started.
         """
-        self._online.wait()
+        if self._online.is_set():
+            return
+        if timeout is None:
+            import os
+            timeout = float(os.environ.get("MODULE_FINDER_OFFLINE_WAIT_SECONDS", "120") or "120")
+        self._online.wait(timeout=timeout if timeout > 0 else None)
 
     @property
     def is_online(self) -> bool:

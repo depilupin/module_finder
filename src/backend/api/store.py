@@ -65,20 +65,38 @@ class EventWriter:
 
 def read_events(scan_id, after_seq=0):
     """Return events with seq > after_seq."""
+    events, _ = read_events_from(scan_id, offset=0, after_seq=after_seq)
+    return events
+
+
+def read_events_from(scan_id, offset=0, after_seq=0):
+    """Incremental reader for events.jsonl starting at byte *offset*.
+
+    Returns (events, new_offset). Only advances new_offset past complete lines so
+    a partially written trailing line is retried on the next poll.
+    """
     path = os.path.join(scan_dir(scan_id), "events.jsonl")
     events = []
+    new_offset = offset
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    break  # partially written line; retry next tick
+                new_offset = f.tell()
                 try:
-                    event = json.loads(line)
+                    event = json.loads(line.decode("utf-8", errors="replace"))
                 except ValueError:
-                    continue  # partially written last line; picked up on the next read
+                    continue
                 if event.get("seq", 0) > after_seq:
                     events.append(event)
     except OSError:
         pass
-    return events
+    return events, new_offset
 
 
 def read_failures_page(scan_id, offset=0, limit=50):

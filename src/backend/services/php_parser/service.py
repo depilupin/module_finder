@@ -6,7 +6,7 @@ import subprocess
 from src.backend.services.base import BaseService
 from src.backend.core.registry import ServiceRegistry
 from src.backend.core.ipc_pool import IPCPool
-from utils.fetcher import in_memory_fetch
+from utils.fetcher import in_memory_fetch, fetch_to_temp_file
 from utils.patterns import url_basename
 from utils.logger import get_logger
 
@@ -55,7 +55,7 @@ class PHPParserService(BaseService):
                 log.info("Installing nikic/php-parser via Composer...")
                 subprocess.run(
                     # Install exactly what composer.lock pins; dist archives need no git.
-                    ["php", "composer.phar", "install", "--no-interaction", "--prefer-dist", "--no-dev"],
+                    ["composer", "install", "--no-interaction", "--prefer-dist", "--no-dev"],
                     cwd=os.path.dirname(__file__),
                     check=True,
                     stdout=subprocess.DEVNULL
@@ -70,7 +70,11 @@ class PHPParserService(BaseService):
                 self.pool = None
                 return
 
-        self.pool = IPCPool(["php", daemon_script], cwd=os.path.dirname(__file__), pool_size=pool_size)
+        self.pool = IPCPool(
+            ["php", "-d", "memory_limit=192M", daemon_script],
+            cwd=os.path.dirname(__file__),
+            pool_size=pool_size,
+        )
 
     def execute(self, payload: dict) -> dict:
         url = payload.get("url")
@@ -103,15 +107,34 @@ class PHPParserService(BaseService):
                 f.writelines(buffer)
 
     def _parse_php_ast(self, url, result_file, file_lock):
-        if not self.pool: return
-        data = in_memory_fetch(url, as_json=False, silent=True, timeout=self.network_timeout)
-        # A web server executes .php files, so a fetched page without a PHP open
-        # tag is rendered output, not source — nothing to parse.
-        if not data or "<?" not in data: return
-        b64 = base64.b64encode(data.encode('utf-8', errors='replace')).decode('ascii')
-        lines = self.pool.request(url, b64, timeout=self.ast_timeout, chunk_size=1024 * 1024,
-                                  line_filter=lambda ln: ln.startswith("{"))
-        self._write([ln + "\n" for ln in lines], result_file, file_lock)
+        if not self.pool:
+            raise RuntimeError("PHP AST parser daemon is unavailable")
+        tmp_path = fetch_to_temp_file(url, timeout=self.network_timeout, silent=True, suffix=".php")
+        if not tmp_path:
+            return
+        try:
+            # Quick check for PHP open tag without loading huge files into RAM
+            has_php_tag = False
+            with open(tmp_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    if b"<?" in chunk:
+                        has_php_tag = True
+                        break
+            if not has_php_tag:
+                return
+            lines = self.pool.request_file(
+                url, tmp_path, timeout=self.ast_timeout,
+                line_filter=lambda ln: ln.startswith("{"),
+            )
+            self._write([ln + "\n" for ln in lines], result_file, file_lock)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def _parse_composer_json(self, url, result_file, file_lock):
         data = in_memory_fetch(url, as_json=True, silent=True, timeout=self.network_timeout)

@@ -1,200 +1,60 @@
-# Docker Setup & Deployment Guide — Module Finder Engine
+# Docker Setup (Module Finder + Caddy + Dozzle)
 
-This guide covers building, testing, and deploying **Module Finder v2.5** as a containerized microservice on your Hostinger Kali VPS.
+Module Finder ships as a single API-only Linux image (`Dockerfile`) plus a VPS stack (`docker-compose.yml` + `Caddyfile`).
 
 ---
 
-## 1. Overview & Architecture
+## 1. What's Inside the Image (`Dockerfile`)
 
-`module_finder` is a high-performance, multi-language zero-disk AST dependency scanner and supply chain intelligence engine.
+- **Base:** `kalilinux/kali-rolling` with `tini -s` (`/usr/bin/tini -s -- /app/.venv/bin/module-finder-api`) for clean zombie/child-process reaping on both VPS and Render.
+- **Recon tools:** `subfinder`, `httpx-toolkit`, pinned `katana` (`v1.7.0`, SHA-256 verified), pinned `gau` (`v2.2.4`, SHA-256 verified).
+- **Python fast runtime extras:** `httpx[http2]` (HTTP/2 multiplexed downloads & `asyncio` Phase 5 registry checks), `orjson` (C/Rust JSON), and `brotli` (Brotli HTTP decompression), plus automatic Linux `/dev/shm` tmpfs temp-file allocation when ≥128 MiB is free.
+- **Parser runtimes:**
+  - Node.js + optional Rust `oxc-parser` (with `meriyah` fallback, `--max-old-space-size=256`, `loc: false`, `onComment`, `EXECUTE_FILE` temp-file IPC over zero-thread POSIX `select.select()` pipes)
+  - PHP + `nikic/php-parser` (`-d memory_limit=192M`, `EXECUTE_FILE` temp-file IPC)
+  - OpenJDK headless + `javaparser-core-3.25.4.jar` (`-Xmx192m`, SHA-1 verified, pre-compiled `Daemon.class` with `Throwable` guard)
+  - In-process Python stdlib `ast.parse()` (20×–50× fast path, with `libcst` fallback ≤ 2 MiB), WordPress, and pure-Python Go/Rust/Ruby/NuGet manifest parsers (zero extra daemons)
+- **Security:** Runs as non-root user `scanner` (`chmod -R a+rX /root /app` so `uv`'s Python symlink is executable) with persistent `/app/output` and `/app/.cache` volumes.
 
-In containerized deployment:
-- **Base image**: `kalilinux/kali-rolling` (provides native `subfinder`, `httpx-toolkit`, and Kali packaging).
-- **Runtimes included**:
-  - **Node.js**: Meriyah AST daemon pool.
-  - **PHP 8.x**: `nikic/php-parser` daemon.
-  - **OpenJDK 17**: Pre-compiled `javaparser` AST daemon.
-  - **Python 3.13 + LibCST**: Concrete syntax tree parser.
-  - **Katana 1.7.0**: Crawling and route extraction.
-- **Service mode**: Runs as an isolated HTTP REST service on port `8001` (managed by `worker.py` and `app.py`).
+---
 
+## 2. VPS Stack (`docker-compose.yml`)
+
+| Service | Image / Build | Purpose | Network / Ports |
+|---|---|---|---|
+| `module-finder` | `./Dockerfile` | Scanner HTTP API (`8001`) | Internal `scanner_net` only (`expose: 8001`) |
+| `caddy` | `caddy:2.9-alpine` | Automatic HTTPS reverse proxy (`Caddyfile`) | Public `80`, `443` |
+| `dozzle` | `amir20/dozzle:v8` | Live container logs & container actions (`start`/`stop`/`restart`) | `127.0.0.1:8080` (SSH tunnel) or optional Caddy `basic_auth` |
+
+### Build & Start
+```bash
+cp .env.example .env
+# Edit .env: set MODULE_FINDER_API_KEY, MODULE_FINDER_API_PREFIX, API_DOMAIN
+mkdir -p output .cache
+docker compose up -d --build
 ```
-                Private Docker Network (threadscan_net)
-  ┌───────────────────────────┐         ┌───────────────────────────────┐
-  │    threadscan-backend     │ ──────► │         module_finder         │
-  │   (FastAPI on :8000)      │         │     (FastAPI on :8001)        │
-  └───────────────────────────┘         └───────────────────────────────┘
-                                                       │
-                                        ┌──────────────┴──────────────┐
-                                        ▼                             ▼
-                                /app/output (Volume)           /app/.cache (Volume)
-                              - private.jsonl                - registry_cache.json
-                              - scan_result.json             - token buckets
-                              - scanner.db
-```
+
+### Accessing Dozzle
+- **SSH tunnel (default, safest):**
+  ```bash
+  ssh -L 8080:127.0.0.1:8080 user@your-vps
+  # Open http://127.0.0.1:8080
+  ```
+- **HTTPS subdomain (optional):** Generate a bcrypt hash (`docker run --rm caddy:2.9-alpine caddy hash-password --plaintext 'password'`), set `DOZZLE_DOMAIN`, `DOZZLE_USER`, `DOZZLE_PASS_HASH` in `.env`, uncomment the Dozzle block in `Caddyfile`, and run `docker compose restart caddy`.
 
 ---
 
-## 2. CLI Mode vs. API Mode
+## 3. Standalone Docker Run (or Render)
 
-The Docker container can be run in two modes:
-
-| Mode | Command | Purpose |
-| :--- | :--- | :--- |
-| **Interactive CLI** (Default) | `uv run module-finder` | Standalone manual recon in the terminal |
-| **HTTP API Mode** (Production) | `uv run module-finder-api` | Microservice controlled by `threadscan-backend` |
-
-In production, Docker Compose automatically overrides the command to run `module-finder-api`.
-
----
-
-## 3. Persistent Volumes (Critical)
-
-`module_finder` writes scan artifacts and caching data to disk. You must mount two host volumes:
-
-1. **`/app/output`**: Holds `scanner.db`, `private.jsonl` (incremental findings), `failures.jsonl`, and `events.jsonl`.
-2. **`/app/.cache`**: Holds `registry_cache.json` (7-day cached lookup results from npm, PyPI, Packagist, Maven, and OSV.dev).
-
-If these volumes are not mounted, all cached lookups and scan histories will be wiped on container restart.
-
----
-
-## 4. Environment Variables Reference
-
-Configure these in your VPS `.env` file:
-
-| Variable | Description | Default / Recommended |
-| :--- | :--- | :--- |
-| `MODULE_FINDER_API_HOST` | Listening host inside container | `0.0.0.0` |
-| `MODULE_FINDER_API_PORT` | Listening port inside container | `8001` |
-| `MODULE_FINDER_API_KEY` | Shared secret key required for API access | *Matches backend `SCANNER_API_KEY`* |
-| `MODULE_FINDER_MAX_SCANS` | Maximum concurrent scans | `2` (adjust according to VPS CPU/RAM) |
-| `MODULE_FINDER_MAX_QUEUED` | Maximum scans waiting in queue | `200` |
-| `MODULE_FINDER_STALL_MINUTES` | Watchdog timeout for stuck scans | `30` |
-| `MODULE_FINDER_RETENTION_DAYS`| Retention period for detailed results | `30` |
-| `MODULE_FINDER_DATABASE_URL` | Scanner database URL (optional) | `sqlite:////app/output/scanner.db` |
-| `MODULE_FINDER_ALLOW_PRIVATE_TARGETS` | Allow scanning local/private IPs | `false` (keep `false` in production!) |
-
----
-
-## 5. Building & Running Locally
-
-### Step 1: Build the Docker Image
 ```bash
 docker build -t module-finder .
-```
-
-### Step 2: Run in API Mode (with persistence)
-```bash
-mkdir -p output .cache
-
-docker run -d \
-  --name module_finder \
+docker run -d --name module-finder \
   -p 8001:8001 \
+  --env-file .env \
   -v "$(pwd)/output:/app/output" \
   -v "$(pwd)/.cache:/app/.cache" \
-  -e MODULE_FINDER_API_KEY="my-secret-key" \
-  module-finder \
-  module-finder-api
+  --ulimit nofile=65536:65536 \
+  module-finder
 ```
 
-### Step 3: Check Engine Health & Tool Availability
-```bash
-curl -H "X-API-Key: my-secret-key" http://localhost:8001/health
-```
-
-Expected JSON response:
-```json
-{
-  "ok": true,
-  "database": true,
-  "running": 0,
-  "queued": 0,
-  "max_scans": 2,
-  "tools": {
-    "subfinder": true,
-    "httpx-toolkit": true,
-    "katana": true,
-    "node": true,
-    "php": true,
-    "java": true
-  }
-}
-```
-
----
-
-## 6. Automated CI/CD (GitHub Actions)
-
-A pre-configured GitHub Actions workflow lives in `.github/workflows/deploy.yml`.
-
-### On `git push origin main`:
-1. GitHub Actions runner builds the Kali-based container image.
-2. Pushes the image to `ghcr.io/<your-username>/module-finder:latest`.
-3. SSHs into your Hostinger Kali VPS and runs:
-   ```bash
-   cd /home/deploy/threadscan
-   echo "$GITHUB_TOKEN" | docker login ghcr.io -u <user> --password-stdin
-   docker compose pull module_finder
-   docker compose up -d module_finder
-   docker image prune -f
-   ```
-
-### Required GitHub Secrets:
-Add under **Settings → Secrets and variables → Actions**:
-- `HOSTINGER_VPS_IP`
-- `HOSTINGER_VPS_USER`
-- `HOSTINGER_SSH_PRIVATE_KEY`
-
----
-
-## 7. Docker Compose Setup (Hostinger Kali VPS)
-
-On your Kali VPS, place `module_finder` inside `/home/deploy/threadscan/docker-compose.yml`:
-
-```yaml
-services:
-  module_finder:
-    image: ghcr.io/<your-username>/module-finder:latest
-    container_name: threadscan_module_finder
-    restart: always
-    command: ["module-finder-api"]
-    env_file:
-      - .env
-    environment:
-      - MODULE_FINDER_API_HOST=0.0.0.0
-      - MODULE_FINDER_API_PORT=8001
-    expose:
-      - "8001"
-    volumes:
-      - ./scanner_output:/app/output
-      - ./scanner_cache:/app/.cache
-    networks:
-      - threadscan_net
-
-networks:
-  threadscan_net:
-    driver: bridge
-```
-
-> **Security Note**: Notice `expose: ["8001"]` instead of `ports: ["8001:8001"]`. `module_finder` is completely hidden from the internet; only the `backend` container on `threadscan_net` can access it.
-
----
-
-## 8. VPS Sizing & Optimization Tips (Kali Linux)
-
-1. **4GB Swap Space Required**:
-   When Katana and Java AST parsers run concurrently, memory demand spikes. If your VPS has 4GB–8GB RAM, run:
-   ```bash
-   sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
-   ```
-2. **Inspect Process Daemon Status**:
-   To see active scans and running subprocesses inside the container:
-   ```bash
-   docker exec -it threadscan_module_finder ps aux
-   ```
-3. **Inspect Output Files Directly on Host**:
-   Scan results are preserved on the VPS host filesystem in `./scanner_output/`:
-   ```bash
-   ls -la /home/deploy/threadscan/scanner_output/
-   ```
+On **Render**, Render builds `Dockerfile` directly and injects `PORT` (which `app.py` honors automatically). Set **Health Check Path** to `/health`.

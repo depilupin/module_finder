@@ -1,33 +1,40 @@
-# Git
-.git
-.gitignore
-
-# Python virtual environment & caches
-.venv
-__pycache__
-*.py[cod]
-*$py.class
-.pytest_cache
-.coverage
-htmlcov
-
-# Local secrets (pass them with `docker run --env-file .env`)
+# Secrets & local environment
 .env
+.env.*
+!.env.example
 
-# Host output and runtime cache
+# Runtime data, scan outputs & caches
 output/
 .cache/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.log
 
-# Local service caches & build artifacts
-node_modules/
-src/backend/services/js_parser/node_modules/
-src/backend/services/php_parser/vendor/
+# Virtualenvs & build/dependency artifacts installed inside the image
+# (Must stay excluded so `COPY . .` does not overwrite image-built layers)
+.venv/
+venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+**/node_modules/
+**/vendor/
 src/backend/services/java_parser/libs/
 src/backend/services/java_parser/*.class
 
-# IDE and OS files
-.idea/
+# Tests, docs, compose & version control
+tests/
+.pytest_cache/
+.coverage
+htmlcov/
+*.md
+docker-compose.yml
+Caddyfile
+.git/
+.gitignore
+.github/
 .vscode/
-*.swp
-*.swo
+.idea/
 .DS_Store
